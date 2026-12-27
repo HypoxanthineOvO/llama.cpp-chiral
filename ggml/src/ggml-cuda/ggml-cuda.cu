@@ -3681,6 +3681,18 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }
+                if (a->type == GGML_TYPE_CHIRAL_35 || a->type == GGML_TYPE_CHIRAL_45) {
+                    // MMVQ and MMQ read 16-bit words. Views can be checked before allocation.
+                    const uintptr_t address = !a->data && a->view_src ? uintptr_t(a->view_src->data) + a->view_offs : uintptr_t(a->data);
+                    if ((address | a->view_offs) & 1) {
+                        return false;
+                    }
+                    for (int i = 1; i < GGML_MAX_DIMS; ++i) {
+                        if (a->ne[i] > 1 && a->nb[i] % a->nb[0] != 0) {
+                            return false;
+                        }
+                    }
+                }
                 if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16 && !ggml_cuda_op_mul_mat_use_fwht(op)) {
                     return false;
                 }
@@ -3736,6 +3748,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_TQ2_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_CHIRAL_35:
+                    case GGML_TYPE_CHIRAL_45:
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
@@ -3776,6 +3790,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_CHIRAL_35:
+                    case GGML_TYPE_CHIRAL_45:
                     case GGML_TYPE_Q5_0:
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
@@ -3809,6 +3825,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1;
         case GGML_OP_SET_ROWS:
             {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+                if (op->type == GGML_TYPE_CHIRAL_35) {
+                    const ggml_tensor * x = op->src[0];
+                    const ggml_tensor * ids = op->src[1];
+                    if ((ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64) ||
+                            (ids->view_offs | ids->nb[0] | ids->nb[1] | ids->nb[2]) % ggml_type_size(ids->type)) {
+                        return false;
+                    }
+                    return (x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) &&
+                        x->ne[0] % 32 == 0 && op->ne[0] % 32 == 0 && ggml_is_contiguous_rows(x) && ggml_is_contiguous_rows(op) &&
+                        (x->view_offs | x->nb[1] | x->nb[2] | x->nb[3]) % ggml_type_size(x->type) == 0;
+                }
+#endif
                 return (
                            (
                                (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_F8_E4M3 ||
@@ -3832,6 +3861,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 ggml_type src0_type = op->src[0]->type;
                 ggml_type src1_type = op->src[1]->type;
+                if ((src0_type == GGML_TYPE_CHIRAL_35 || src0_type == GGML_TYPE_CHIRAL_45) && (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16 || src1_type == GGML_TYPE_BF16)) {
+                    const ggml_tensor * x = op->src[0];
+                    const size_t bs = ggml_element_size(x);
+                    return ggml_is_contiguous(op->src[1]) && x->nb[0] == bs && x->nb[1] % bs == 0 && x->nb[2] % bs == 0 && x->nb[3] % bs == 0;
+                }
                 if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_F8_E4M3) {
                     return true;
                 }

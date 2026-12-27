@@ -2,6 +2,7 @@
 
 from glob import glob
 import os
+import sys
 
 HEAD_SIZES_KQ = [40, 64, 72, 80, 96, 112, 128, 192, 256, 320, 512, 576]
 
@@ -43,7 +44,7 @@ TYPES_MMQ = [
     "GGML_TYPE_Q1_0",
     "GGML_TYPE_Q2_0",
     "GGML_TYPE_TQ1_0", "GGML_TYPE_TQ2_0",
-    "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0",
+    "GGML_TYPE_Q4_0", "GGML_TYPE_Q4_1", "GGML_TYPE_CHIRAL_35", "GGML_TYPE_CHIRAL_45", "GGML_TYPE_Q5_0", "GGML_TYPE_Q5_1", "GGML_TYPE_Q8_0",
     "GGML_TYPE_Q2_K", "GGML_TYPE_Q3_K", "GGML_TYPE_Q4_K", "GGML_TYPE_Q5_K", "GGML_TYPE_Q6_K",
     "GGML_TYPE_IQ2_XXS", "GGML_TYPE_IQ2_XS", "GGML_TYPE_IQ2_S", "GGML_TYPE_IQ3_XXS", "GGML_TYPE_IQ3_S",
     "GGML_TYPE_IQ1_S", "GGML_TYPE_IQ4_NL", "GGML_TYPE_IQ4_XS", "GGML_TYPE_MXFP4", "GGML_TYPE_NVFP4"
@@ -74,8 +75,26 @@ def get_short_name(long_quant_name):
     return long_quant_name.replace("GGML_TYPE_", "").lower()
 
 
-for filename in glob("*.cu"):
-    os.remove(filename)
+if "--native-fa" not in sys.argv:
+    for filename in glob("*.cu"):
+        os.remove(filename)
+
+for name in ("q4_0", "q8_0", "chiral_35"):
+    quant = "GGML_TYPE_" + name.upper()
+    for ncols in (8, 16, 32, 64):
+        with open(f"fattn-mma-f16-instance-{name}-{name}-cols{ncols}.cu", "w") as f:
+            f.write(SOURCE_FATTN_MMA_START)
+            for j in (1, 2, 4, 8):
+                for d in (128, 256):
+                    f.write(SOURCE_FATTN_MMA_CASE.format(head_size_kq=d, head_size_v=d,
+                            ncols1=ncols // j, ncols2=j, type_k=quant, type_v=quant))
+
+with open("fattn-vec-instance-chiral_35-chiral_35.cu", "w") as f:
+    f.write(SOURCE_FATTN_VEC.replace("DECL_FATTN_VEC_CASE( 64, {type_k}, {type_v});\n", "").format(
+        type_k="GGML_TYPE_CHIRAL_35", type_v="GGML_TYPE_CHIRAL_35"))
+
+if "--native-fa" in sys.argv:
+    sys.exit(0)
 
 for type_kv in TYPES_KV_TILE:
     for head_size_kq in HEAD_SIZES_KQ:

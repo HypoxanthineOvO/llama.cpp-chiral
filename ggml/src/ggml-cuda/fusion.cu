@@ -7,6 +7,8 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -158,7 +160,7 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+    const bool bad_padding_clear = src0->type != GGML_TYPE_CHIRAL_45 && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
                                    src0->view_src;
 
@@ -282,7 +284,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
 
     // The padding of a compute-buffer weight that is a view cannot be cleared, see ggml_cuda_mul_mat.
     const auto bad_padding_clear = [](const ggml_tensor * x) {
-        return ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+        return x->type != GGML_TYPE_CHIRAL_45 && ggml_backend_buffer_get_usage(x->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
             ggml_nbytes(x) != ggml_backend_buffer_get_alloc_size(x->buffer, x) && x->view_src;
     };
     const int device = ggml_cuda_get_device();
@@ -1735,6 +1737,65 @@ static bool ggml_cuda_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> 
     return true;
 }
 
+static bool ggml_cuda_indexer_chain(ggml_cgraph * graph, int rows, int reshape, int score) {
+    const int ids[] = { rows, reshape, score };
+    const ggml_op ops[] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_LIGHTNING_INDEXER };
+    if (!ggml_can_fuse_subgraph_ext(graph, ids, 3, ops, &score, 1)) {
+        return false;
+    }
+    const ggml_tensor * gather = graph->nodes[rows];
+    const ggml_tensor * dst    = graph->nodes[score];
+    const ggml_tensor * cache  = gather->src[0];
+    const ggml_tensor * cells  = gather->src[1];
+    const ggml_tensor * q      = dst->src[0];
+    const ggml_tensor * root   = ggml_cuda_view_root(gather);
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (s != 1 && dst->src[s] && ggml_cuda_view_root(dst->src[s]) == root) {
+            return false;
+        }
+    }
+    return dst->src[1] == graph->nodes[reshape] && dst->src[1]->src[0] == gather &&
+           q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1 &&
+           cache->ne[0] == 128 && ggml_is_matrix(cache) && cache->nb[0] == ggml_type_size(cache->type) &&
+           (cache->type == GGML_TYPE_CHIRAL_35 || cache->type == GGML_TYPE_Q8_0 || cache->type == GGML_TYPE_Q4_0) &&
+           cells->type == GGML_TYPE_I32 && ggml_is_vector(cells) && ggml_is_contiguous(cells) &&
+           cells->ne[0] == dst->ne[0] && gather->type == GGML_TYPE_F32;
+}
+
+// Move the gather after the independent query and weight ops, before allocation.
+static void ggml_cuda_gather_indexer(ggml_cgraph * graph, int score, ggml_backend_graph_optimize_params * params) {
+    ggml_tensor * dst = graph->nodes[score];
+    if (dst->op != GGML_OP_LIGHTNING_INDEXER || dst->src[1]->op != GGML_OP_RESHAPE) {
+        return;
+    }
+    const int reshape = ggml_cuda_node_idx(graph, dst->src[1], score - 128, score);
+    if (reshape < 1) {
+        return;
+    }
+    const int rows = ggml_cuda_node_idx(graph, dst->src[1]->src[0], score - 128, reshape);
+    if (rows < 0 || !ggml_cuda_indexer_chain(graph, rows, reshape, score)) {
+        return;
+    }
+    ggml_tensor * gather = graph->nodes[rows];
+    for (int i = rows + 1; i < score; ++i) {
+        const ggml_tensor * t = graph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        for (const ggml_tensor * src : { gather->src[0], gather->src[1] }) {
+            const auto * a = ggml_cuda_view_root(t);
+            const auto * b = ggml_cuda_view_root(src);
+            if (a == b || (a->data && b->data && a->buffer && b->buffer && ggml_cuda_tensors_overlap(a, b))) {
+                return;
+            }
+        }
+    }
+    if (ggml_cuda_gather_nodes(graph, { rows, reshape }, score, nullptr)) {
+        params->add_alloc_dep(params->user_data, gather->src[0], dst);
+        params->add_alloc_dep(params->user_data, gather->src[1], dst);
+    }
+}
+
 // gather the nodes of ggml_cuda_try_fuse_ssm_conv_hist or ggml_cuda_try_fuse_ssm_conv_state that end at the SILU at
 // silu_idx, and keep x until the SILU
 // no batch size checks here, graph_optimize must give the same node order for every ubatch size
@@ -2181,6 +2242,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     ggml_tensor * node = cgraph->nodes[i];
 
     if (node->op == GGML_OP_GET_ROWS) {
+        if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_LIGHTNING_INDEXER &&
+                ggml_cuda_indexer_chain(cgraph, i, i + 1, i + 2)) {
+            ggml_tensor * dst = cgraph->nodes[i + 2];
+            if (dst->src[0]->ne[2] < 8 && !ggml_is_empty(dst) && cuda_ctx->stream_context().concurrent_events.empty() &&
+                    !ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[i + 1]) && !ggml_cuda_internal_async_reads(*cuda_ctx, dst) &&
+                    !ggml_cuda_tensors_overlap(dst, node->src[0]) && !ggml_cuda_tensors_overlap(dst, node->src[1])) {
+                ggml_cuda_lightning_indexer(*cuda_ctx, dst, node);
+                return 2;
+            }
+        }
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
             return n;
         }
@@ -2781,6 +2852,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
         ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+        ggml_cuda_gather_indexer(cgraph, i, params);
     }
     for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {

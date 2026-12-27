@@ -1647,6 +1647,10 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
     }
 }
 
+static bool ggml_metal_is_chiral(enum ggml_type type) {
+    return type == GGML_TYPE_CHIRAL_35 || type == GGML_TYPE_CHIRAL_45;
+}
+
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
     const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
@@ -1659,6 +1663,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
 
         for (size_t i = 0, n = 3; i < n; ++i) {
             if (op->src[i] != NULL && op->src[i]->type == GGML_TYPE_BF16) {
+                return false;
+            }
+        }
+    }
+
+    // Views need no kernel. Metal has no kernels that read or write Chiral blocks.
+    if (!ggml_op_is_empty(op->op)) {
+        if (ggml_metal_is_chiral(op->type)) {
+            return false;
+        }
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (op->src[i] && ggml_metal_is_chiral(op->src[i]->type)) {
                 return false;
             }
         }

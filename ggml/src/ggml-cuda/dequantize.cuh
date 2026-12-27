@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common.cuh"
+#include "chiral-35.cuh"
+#include "chiral-45.cuh"
 #include "common-float.cuh"
 #include "convert.cuh"
 
@@ -8,6 +10,25 @@ typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int
 
 template<typename dst_t>
 using dequantize_kq_t = void (*)(const void * vx, const int64_t ib, dst_t * y, const int tid);
+
+static __device__ __forceinline__ void dequantize_chiral_35(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_chiral_35 & b = ((const block_chiral_35 *) vx)[ib];
+    int scale;
+    const int2 q = chiral_35_unpack(b, iqs / 8, scale);
+    const int pair = ((iqs & 4) ? q.y : q.x) >> (8*(iqs & 2));
+    const float d = chiral_35_scale(scale);
+    v.x = d == 0.0f ? 0.0f : d * int8_t(pair);
+    v.y = d == 0.0f ? 0.0f : d * int8_t(pair >> 8);
+}
+
+static __device__ __forceinline__ void dequantize_chiral_45(const void * vx, const int64_t ib, const int iqs, float2 & v) {
+    const block_chiral_45 & b = ((const block_chiral_45 *) vx)[ib];
+    int scale;
+    const int pair = chiral_45_unpack(b, iqs / 4, scale) >> (8*(iqs & 2));
+    const float d = chiral_45_scale(scale);
+    v.x = d == 0.0f ? 0.0f : d * int8_t(pair);
+    v.y = d == 0.0f ? 0.0f : d * int8_t(pair >> 8);
+}
 
 static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q1_0 * x = (const block_q1_0 *) vx;

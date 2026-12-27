@@ -1,8 +1,9 @@
-#include "common-arch.cuh"
+#include "chiral-35-tuning.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "vecdotq.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -20,6 +21,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_Q4_1:
             mul_mat_q_case<GGML_TYPE_Q4_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_CHIRAL_35:
+            mul_mat_q_case<GGML_TYPE_CHIRAL_35, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_CHIRAL_45:
+            mul_mat_q_case<GGML_TYPE_CHIRAL_45, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q5_0:
             mul_mat_q_case<GGML_TYPE_Q5_0, GGML_PREC_Q8>(ctx, args, stream);
@@ -227,8 +234,9 @@ void ggml_cuda_mul_mat_q(
     void        *  dst_d =                  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
+    // Chiral kernels load only whole blocks within the weight rows.
     for (const ggml_tensor * t : { src0, gate }) {
-        if (t && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        if (t && t->type != GGML_TYPE_CHIRAL_35 && t->type != GGML_TYPE_CHIRAL_45 && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
             const size_t size_data  = ggml_nbytes(t);
             const size_t size_alloc = ggml_backend_buffer_get_alloc_size(t->buffer, t);
             if (size_alloc > size_data) {
@@ -267,6 +275,11 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            // Leave room for experts that receive more tokens than the mean.
+            if (src0->type == GGML_TYPE_CHIRAL_35 && !fallback && dst->type == GGML_TYPE_F32 && ncols_opt >= 8 && ncols_opt <= 32) {
+                const auto policy = chiral_35_tuning_policy(cc, ggml_cuda_info().devices[id].nsm);
+                ncols_opt += (ncols_opt * policy.mmq_j_slack_pct + 99) / 100;
+            }
             if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
@@ -421,6 +434,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
+        case GGML_TYPE_CHIRAL_35:
+        case GGML_TYPE_CHIRAL_45:
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:

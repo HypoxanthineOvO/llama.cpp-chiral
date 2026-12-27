@@ -413,8 +413,9 @@ llama_kv_cache::llama_kv_cache(
             attn_rot_k = true;
         }
 
+        const char * env_rot_v_disable = getenv("LLAMA_ATTN_ROT_V_DISABLE");
         const bool attn_rot_v =
-            !attn_rot_disable &&
+            !attn_rot_disable && (!env_rot_v_disable || atoi(env_rot_v_disable) == 0) &&
             n_embd_head_v_all > 0 &&
             ggml_is_quantized(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;

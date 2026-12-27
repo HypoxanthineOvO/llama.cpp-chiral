@@ -5,6 +5,7 @@
 #include "lightning-indexer.cuh"
 #include "fattn-vec-quant.cuh"
 #include "convert.cuh"
+#include "dequantize.cuh"
 #include "mma.cuh"
 
 // tokens scored per block by the tile kernel
@@ -190,7 +191,29 @@ static __global__ void lightning_indexer_kernel_mma(
 // thanks to that one warp operating on float4 processes whole indexer K/Q vectors
 // 32 * 4 = 128 (N_EMBD)
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
+// Match GET_ROWS lane order, including the two halves of a Q4_0 block.
+template <ggml_type type>
+static __device__ __forceinline__ float4 lightning_gather4(const char * row, int lane) {
+    const int block = lane / 8;
+    const int offset = (lane % 8)*4;
+    float2 a, b;
+    if constexpr (type == GGML_TYPE_Q4_0) {
+        float4 v;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            dequantize_q4_0(row, block, (offset % 16) + i, a);
+            ((float *) &v)[i] = offset < 16 ? a.x : a.y;
+        }
+        return v;
+    } else {
+        constexpr dequantize_kernel_t decode = type == GGML_TYPE_CHIRAL_35 ? dequantize_chiral_35 : dequantize_q8_0;
+        decode(row, block, offset, a);
+        decode(row, block, offset + 2, b);
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K, bool GATHER = false>
 static __global__ void lightning_indexer_kernel_vec(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_stream, int64_t n_batch, int64_t n_kv,
@@ -199,7 +222,7 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3, const int32_t * cells = nullptr
     ) {
 
     GGML_UNUSED_VARS(n_stream, n_batch, nb2, nbk1, nbw2, nbm2);
@@ -223,7 +246,13 @@ static __global__ void lightning_indexer_kernel_vec(
 
     float4 k_reg_f[K_VECS_PER_WARP];
 
-    if constexpr (TYPE_K == GGML_TYPE_F32) {
+    if constexpr (GATHER) {
+#pragma unroll
+        for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+            const int p = start_kv + k;
+            k_reg_f[k] = p < n_kv ? lightning_gather4<TYPE_K>(K + cells[p]*nbk1, i_lane) : make_float4(0, 0, 0, 0);
+        }
+    } else if constexpr (TYPE_K == GGML_TYPE_F32) {
         // direct copy of float4
 #pragma unroll
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
@@ -507,7 +536,7 @@ static __global__ void lightning_indexer_kernel_tile(
         );                                                                                  \
     } else
 
-void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * gather) {
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2]; // weights
@@ -699,6 +728,24 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dim3 block(32, WARPS_PER_BLOCK);
         int num_kv_blocks = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
         dim3 grid(num_kv_blocks, n_batch, n_stream);
+
+        if (gather) {
+            const ggml_tensor * cache = gather->src[0];
+            const auto launch = [&](auto type) {
+                lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, decltype(type)::value, true>
+                    <<<grid, block, 0, ctx.stream()>>>(
+                        q_d, (const char *) cache->data, w_d, m_d, dst_d,
+                        n_stream, n_batch, n_kv, nb1, nb2, nb3, nbq1, nbq2, nbq3,
+                        cache->nb[1], 0, 0, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3,
+                        nem3, (const int32_t *) gather->src[1]->data);
+            };
+            switch (cache->type) {
+                case GGML_TYPE_CHIRAL_35: return launch(std::integral_constant<ggml_type, GGML_TYPE_CHIRAL_35>{});
+                case GGML_TYPE_Q8_0:      return launch(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>{});
+                case GGML_TYPE_Q4_0:      return launch(std::integral_constant<ggml_type, GGML_TYPE_Q4_0>{});
+                default: GGML_ABORT("unsupported gathered key type");
+            }
+        }
 
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_F16)
         LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 4, k, GGML_TYPE_Q4_0)

@@ -783,6 +783,8 @@ public:
     llm_graph_input_kpool(const llama_memory_hybrid_idx_context * mctx, uint32_t kpool) : mctx(mctx), kpool(kpool) {}
     virtual ~llm_graph_input_kpool() = default;
 
+    ggml_backend_buffer_t resident_buffer() const override { return table_buf.get(); }
+
     void set_input(const llama_ubatch * ubatch) override {
         if (mctx == nullptr) {
             set_input_no_mem(ubatch);
@@ -790,8 +792,36 @@ public:
         }
         mctx->get_idx()->set_input_k_idxs(k_idxs, ubatch);
         mctx->set_input_kpool(pool_cells, pool_idxs, pool_mask, tail_idxs, nullptr, new_pool_idxs, new_pool_rep,
-                              ubatch, new_pool_pos);
+                              ubatch, new_pool_pos, upload.backend ? &upload : nullptr);
     }
+
+    // Draft graphs can overwrite the shared compute buffer. Keep the tables in a separate allocation.
+    void init_tables(ggml_context * ctx, ggml_backend_sched_t sched, ggml_backend_t backend, uint32_t n_pool, uint32_t n_tokens, bool resident) {
+        upload.backend = backend;
+        upload.resident = resident;
+        if (resident) {
+            table_ctx.reset(ggml_init({ 3*ggml_tensor_overhead(), nullptr, true }));
+            ctx = table_ctx.get();
+        }
+        pool_cells = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pool);
+        pool_idxs  = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        pool_mask  = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_pool, n_tokens);
+        if (resident) {
+            table_buf.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
+            if (!table_buf) {
+                throw std::runtime_error("failed to allocate QSA decode tables");
+            }
+        } else if (backend) {
+            // Keep the same leaf backends as decode so the prompt reservation covers both graphs.
+            for (auto * t : { pool_cells, pool_idxs, pool_mask }) {
+                ggml_backend_sched_set_tensor_backend(sched, t, backend);
+            }
+        }
+    }
+
+    ggml_context_ptr table_ctx;
+    ggml_backend_buffer_ptr table_buf;
+    llama_memory_hybrid_idx_context::kpool_upload upload;
 
     // the cells are the ubatch tokens, the blocks are kpool consecutive tokens of one sequence
     void set_input_no_mem(const llama_ubatch * ubatch) {
@@ -919,9 +949,25 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    ggml_backend_t device = nullptr;
+    if (sched && !model.no_alloc() && cparams.offload_kqv &&
+            ggml_backend_sched_get_n_copies(sched) == 1) {
+        for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                if (device || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0) {
+                    device = nullptr;
+                    break;
+                }
+                device = backend;
+            }
+        }
+    }
+    // Reserve and output-free prompt graphs must not retain a second copy of the decode tables.
+    const bool resident = device && n_outputs > 0 && mctx_hyb->has_kpool_slots() &&
+                          n_tokens <= llama_memory_hybrid_idx_context::kpool_upload::max_tokens;
+    inp->init_tables(ctx0, sched, device, n_pool, n_tokens, resident);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);

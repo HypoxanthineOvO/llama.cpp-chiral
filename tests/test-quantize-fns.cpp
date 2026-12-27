@@ -2,17 +2,23 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "../ggml/src/ggml-quants.h"
 
 #undef NDEBUG
 #include <assert.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <random>
 #include <math.h>
 #include <stdio.h>
 #include <string>
 #include <cstring>
 #include <vector>
+
+#if defined(__SSE2__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #if defined(_MSC_VER)
 #pragma warning(disable: 4244 4267) // possible loss of data
@@ -343,6 +349,7 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_PTQ1_0  ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_CHIRAL_35 ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
@@ -499,6 +506,332 @@ static int test_quantize_imatrix_degenerate(bool verbose) {
     return num_failed;
 }
 
+template<typename Block>
+static int test_chiral_exact(bool verbose, ggml_type type,
+        void (*ref_row)(const float *, Block *, int64_t, const float *)) {
+    uint64_t start, start_wide, start_fallback;
+    ggml_chiral_stats(type, &start, &start_wide, &start_fallback);
+#if defined(__SSE2__) || defined(_M_X64)
+    {
+        float x[32] = {};
+        x[31] = -std::numeric_limits<float>::denorm_min();
+        Block ref, got;
+        const unsigned csr = _mm_getcsr();
+        _mm_setcsr(csr & ~_MM_DENORMALS_ZERO_ON);
+        ref_row(x, &ref, 32, nullptr);
+        _mm_setcsr(csr | _MM_DENORMALS_ZERO_ON);
+        ggml_quantize_chunk(type, x, &got, 0, 1, 32, nullptr);
+        _mm_setcsr(csr);
+        if (ref.scale_e5m3 == 0 || memcmp(&ref, &got, sizeof(ref)) != 0) {
+            fprintf(stderr, "%s subnormal block mismatch with DAZ\n", ggml_type_name(type));
+            return 1;
+        }
+    }
+#endif
+    std::mt19937 rng(35);
+    std::normal_distribution<float> gaussian;
+    std::exponential_distribution<float> exponential;
+    constexpr int blocks = 2048;
+    int differences = 0;
+    for (int i = 0; i < blocks; ++i) {
+        float x[32], w[32];
+        for (int j = 0; j < 32; ++j) {
+            const float v = gaussian(rng);
+            const float bf = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
+            switch (i % 10) {
+                case 0: x[j] = bf; break;
+                case 1: x[j] = v; break;
+                case 2: x[j] = std::copysign(exponential(rng), v); break;
+                case 3: x[j] = j % 3 ? bf : 0.0f; break;
+                case 4: x[j] = (j + 1)*std::numeric_limits<float>::denorm_min(); break;
+                case 5: x[j] = std::ldexp(bf, j % 2 ? -115 : 115); break;
+                case 6: x[j] = 0; break;
+                case 7: x[j] = j == 0 ? (type == GGML_TYPE_CHIRAL_45 ? 52.0f : 31.0f)*1.0625f : j - 15.5f; break;
+                case 8: x[j] = j ? bf : std::numeric_limits<float>::infinity(); break;
+                case 9: x[j] = j ? bf : std::numeric_limits<float>::quiet_NaN(); break;
+            }
+            w[j] = exponential(rng);
+        }
+        Block ref, got;
+        ref_row(x, &ref, 32, nullptr);
+        ggml_quantize_chunk(type, x, &got, 0, 1, 32, nullptr);
+        differences += memcmp(&ref, &got, sizeof(ref)) != 0;
+
+        switch ((i/10) % 8) {
+            case 0: std::fill(w, w + 32, 0.0f); break;
+            case 1: w[17] = -1; break;
+            case 2: w[31] = std::numeric_limits<float>::quiet_NaN(); break;
+            case 3: w[15] = std::numeric_limits<float>::infinity(); break;
+            case 4: w[0] = std::numeric_limits<float>::denorm_min(); break;
+            case 5: std::fill(w, w + 8, 0.0f); break;
+            case 6: for (int j = 0; j < 32; ++j) { w[j] = j % 7; } break;
+        }
+        ref_row(x, &ref, 32, w);
+        ggml_quantize_chunk(type, x, &got, 0, 1, 32, w);
+        differences += memcmp(&ref, &got, sizeof(ref)) != 0;
+    }
+    // Two rows share an imatrix. Each has a full superblock and a one-block tail.
+    constexpr int batches = 256;
+    constexpr int width = 256 + 32;
+    constexpr int nblocks = 2*width/32;
+    for (int i = 0; i < batches; ++i) {
+        float x[2*width], w[width];
+        for (int j = 0; j < width; ++j) {
+            w[j] = j % 5 == 0 ? 0.0f : j % 7 == 0 ? std::ldexp(1.0f, -115) : exponential(rng);
+            for (int r = 0; r < 2; ++r) {
+                const float v = j % 32 == 0 ? 32.0f : j % 3 == 0 ? 0.0f : gaussian(rng);
+                x[r*width + j] = ggml_bf16_to_fp32(ggml_fp32_to_bf16(v));
+            }
+        }
+        if (i % 4 == 0) {
+            w[63] = -1.0f;
+            x[128] = std::numeric_limits<float>::infinity();
+        }
+        Block ref[nblocks], got[nblocks];
+        for (int r = 0; r < 2; ++r) {
+            ref_row(x + r*width, ref + r*width/32, width, w);
+        }
+        ggml_quantize_chunk(type, x, got, 0, 2, width, w);
+        for (int j = 0; j < nblocks; ++j) {
+            differences += memcmp(ref + j, got + j, sizeof(*got)) != 0;
+        }
+    }
+    uint64_t avx2, wide, fallback;
+    ggml_chiral_stats(type, &avx2, &wide, &fallback);
+    avx2 -= start;
+    wide -= start_wide;
+    fallback -= start_fallback;
+    bool missing = false;
+#if defined(__x86_64__) && defined(__SIZEOF_INT128__) && (defined(__GNUC__) || defined(__clang__))
+    missing = __builtin_cpu_supports("avx2") && (!wide || wide >= avx2 || !fallback);
+#endif
+    if (verbose || differences || missing) {
+        printf("%s byte mismatches: %d/%d blocks, AVX2 %llu (wide %llu), fallback %llu\n",
+                ggml_type_name(type), differences, 2*blocks + batches*nblocks,
+                (unsigned long long) avx2, (unsigned long long) wide, (unsigned long long) fallback);
+    }
+    return differences + missing;
+}
+
+static int test_chiral_45(bool verbose) {
+    constexpr ggml_type type = GGML_TYPE_CHIRAL_45;
+    static_assert(type == 145 && sizeof(block_chiral_45) == 18, "Chiral-4.5 format");
+    const auto * cpu = ggml_get_type_traits_cpu(type);
+    int errors = 0;
+    errors += ggml_blck_size(type) != 32 || ggml_type_size(type) != 18 || cpu->vec_dot_type != GGML_TYPE_Q8_0;
+    block_chiral_45 q = { 0x78, 0xaa, { 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+                                       0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe } };
+    const int golden[] = { -52, -37, -29, -22, -14, -10, -5, -1, 1, 5, 10, 14, 22, 29, 37, 52 };
+    const int levels[2][16] = {
+        { -52, -37, -29, -22, -17, -12, -7, -3, 1, 5, 10, 14, 19, 25, 32, 43 },
+        { -43, -32, -25, -19, -14, -10, -5, -1, 3, 7, 12, 17, 22, 29, 37, 52 },
+    };
+    float x[32];
+    dequantize_row_chiral_45(&q, x, 32);
+    for (int j = 0; j < 32; ++j) {
+        errors += x[j] != golden[j % 16];
+    }
+    block_chiral_45 got;
+    quantize_row_chiral_45(x, &got, 32);
+    errors += memcmp(&q, &got, sizeof(q)) != 0;
+    errors += ggml_validate_row_data(type, &q, sizeof(q) - 1);
+    for (int c = 0; c < 256; ++c) {
+        q.scale_e5m3 = c;
+        errors += ggml_validate_row_data(type, &q, sizeof(q)) != (c < 248);
+        const float d = c >= 248 ? 0.0f : c < 8 ? c/131072.0f : std::ldexp(1.0f + (c % 8)/8.0f, c/8 - 15);
+        for (int sel = 0; sel < 256; ++sel) {
+            q.sel = sel;
+            dequantize_row_chiral_45(&q, x, 32);
+            for (int j = 0; j < 32; ++j) {
+                errors += x[j] != d*levels[(sel >> (j/4)) & 1][j % 16] || (d == 0 && std::signbit(x[j]));
+            }
+        }
+    }
+
+    const block_chiral_45 zero = {};
+    for (float v : { -0.0f, INFINITY, -INFINITY, NAN }) {
+        std::fill(x, x + 32, 0.0f);
+        x[31] = v;
+        quantize_row_chiral_45(x, &got, 32);
+        errors += memcmp(&got, &zero, sizeof(got)) != 0;
+    }
+    x[31] = std::numeric_limits<float>::denorm_min();
+    quantize_row_chiral_45(x, &got, 32);
+    errors += got.scale_e5m3 != 1 || got.sel != 0;
+    x[31] = std::numeric_limits<float>::max();
+    quantize_row_chiral_45(x, &got, 32);
+    errors += got.scale_e5m3 != 247 || got.sel != 0x80;
+
+    // Equal errors at the two smallest positive scales favor the first code.
+    std::fill(x, x + 32, 1.5f/131072.0f);
+    quantize_row_chiral_45(x, &got, 32);
+    errors += got.scale_e5m3 != 1 || got.sel != 0;
+
+    // Anchor scale 1, then test a midpoint and a group tied between both mirrors.
+    std::fill(x, x + 32, -52.0f);
+    x[0] = 3.0f;
+    std::fill(x + 4, x + 8, 0.0f);
+    quantize_row_chiral_45(x, &got, 32);
+    errors += got.scale_e5m3 != 120 || got.sel != 0 || got.qs[0] != 8 || got.qs[2] != 0x88;
+
+    float w[32] = {};
+    for (float v : { 0.0f, -1.0f, NAN, INFINITY }) {
+        w[0] = v;
+        ggml_quantize_chunk(type, x, &q, 0, 1, 32, w);
+        errors += memcmp(&got, &q, sizeof(got)) != 0;
+    }
+    std::fill(x, x + 32, 0.75f);
+    std::fill(w, w + 32, 1.0f);
+    x[0] = 52.0f;
+    w[0] = 0.0f;
+    ggml_quantize_chunk(type, x, &q, 0, 1, 32, w);
+    dequantize_row_chiral_45(&q, x, 32);
+    errors += q.scale_e5m3 != 121 || x[0] != 48.375f;
+
+    block_q8_0 act;
+    act.d = ggml_fp32_to_fp16(0.25f);
+    float expected = 0, dot = 0;
+    for (int j = 0; j < 32; ++j) {
+        act.qs[j] = 7*j - 110;
+        expected += x[j]*act.qs[j]*0.25f;
+    }
+    cpu->vec_dot(32, &dot, 0, &q, 0, &act, 0, 1);
+    errors += dot != expected;
+
+    std::mt19937 rng(45);
+    std::normal_distribution<float> normal;
+    for (int width : { 32, 96, 256, 288, 512, 2048 }) {
+        const int nb = width/32;
+        std::vector<float> rows(5*width), weights(2*width);
+        std::vector<block_chiral_45> out(5*nb), ref(nb);
+        for (int j = 0; j < width; ++j) {
+            const float v = ggml_bf16_to_fp32(ggml_fp32_to_bf16(normal(rng)));
+            for (int r = 1; r <= 4; ++r) {
+                rows[r*width + j] = v;
+            }
+            weights[j] = j % 3 ? 1.0f : 0.0f;
+            weights[width + j] = j % 5 ? 0.0f : 100.0f;
+        }
+        for (int e = 0; e < 2; ++e) {
+            const int row = 1 + 2*e;
+            const float * im = weights.data() + e*width;
+            errors += ggml_quantize_chunk(type, rows.data(), out.data(), row*width, 2, width, im) != 2*nb*sizeof(q);
+            for (int j = 0; j < width; j += 256) {
+                quantize_row_chiral_45_weighted_ref(rows.data() + row*width + j, ref.data() + j/32, std::min(256, width - j), im + j);
+            }
+            for (int r : { row, row + 1 }) {
+                errors += memcmp(ref.data(), out.data() + r*nb, nb*sizeof(q)) != 0;
+            }
+        }
+        errors += width >= 256 && memcmp(out.data() + nb, out.data() + 3*nb, nb*sizeof(q)) == 0;
+        for (int j = 0; j < nb; ++j) {
+            errors += memcmp(&out[j], &zero, sizeof(q)) != 0;
+        }
+    }
+    if (errors || verbose) {
+        printf("chiral_45 format, weights, rows and Q8_0 dot: %s (%d errors)\n", RESULT_STR[errors != 0], errors);
+    }
+    return errors;
+}
+
+static int test_chiral_35(bool verbose) {
+    constexpr ggml_type type = GGML_TYPE_CHIRAL_35;
+    static_assert(type == 144, "published Chiral-3.5 tensor type");
+    const auto * traits = ggml_get_type_traits(type);
+    if (traits->type_size != 14 || traits->blck_size != 32) {
+        return 1;
+    }
+
+    const uint8_t expected[14] = { 0x77, 0x9b, 0x4f, 0x92, 0x24, 0x92, 0xb4, 0x6d, 0x24, 0xd9, 0xb6, 0x6d, 0x6d, 0xdb };
+    float x[32], weights[32] = {};
+    uint8_t q[14];
+    x[0] = 31.0f * 1.0625f;
+    for (int i = 1; i < 32; ++i) {
+        x[i] = i - 15.5f;
+    }
+
+    int errors = 0;
+    for (float w : { 0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN() }) {
+        weights[0] = w;
+        ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+        errors += memcmp(q, expected, sizeof(q)) != 0;
+    }
+    const uint8_t weighted[14] = { 0x79, 0x4e, 0x4f, 0x12, 0x49, 0x92, 0xb4, 0x6d, 0x24, 0xd9, 0xb6, 0x6d, 0x6d, 0xdb };
+    for (int i = 0; i < 32; ++i) {
+        weights[i] = i % 3 ? i : 0;
+    }
+    weights[1] = 1024.0f;
+    ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+    errors += memcmp(q, weighted, sizeof(q)) != 0;
+
+#if defined(__SSE2__) || defined(_M_X64)
+    const unsigned csr = _mm_getcsr();
+    _mm_setcsr(csr | _MM_DENORMALS_ZERO_ON);
+#endif
+    weights[0] = -std::numeric_limits<float>::denorm_min();
+    ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+    errors += memcmp(q, expected, sizeof(q)) != 0;
+    weights[0] = -0.0f;
+    ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+    errors += memcmp(q, weighted, sizeof(q)) != 0;
+#if defined(__SSE2__) || defined(_M_X64)
+    _mm_setcsr(csr);
+#endif
+
+    // The other blocks change sigma2 and the floor enough to favor clipping by seven scale codes.
+    float row[256], imatrix[256];
+    std::copy(x, x + 32, row);
+    std::copy(weights, weights + 32, imatrix);
+    std::fill(row + 32, row + 256, 10.0f);
+    std::fill(imatrix + 32, imatrix + 256, 1.0f);
+    block_chiral_35 blocks[8];
+    ggml_quantize_chunk(type, row, blocks, 0, 1, 256, imatrix);
+    errors += blocks[0].scale_e5m3 != 0x71;
+
+    // Sparse inputs can favor a scale without an exact zero.
+    x[0] = 32.0f;
+    for (int j = 4; j < 32; j += 4) {
+        x[j] = 0;
+    }
+    ggml_quantize_chunk(type, x, q, 0, 1, 32, nullptr);
+    errors += q[0] != 0x77;
+
+    // A channel absent from calibration must still preserve a large weight.
+    std::fill(x, x + 32, 0.75f);
+    std::fill(weights, weights + 32, 1.0f);
+    x[0] = 32.0f;
+    weights[0] = 0.0f;
+    ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+    float restored[32];
+    traits->to_float(q, restored, 32);
+    errors += !(std::fabs(restored[0] - x[0]) <= 1.0f);
+
+    for (int i = 0; i < 256; ++i) {
+        q[0] = i;
+        errors += ggml_validate_row_data(type, q, sizeof(q)) != (i < 248);
+        if (i >= 248) {
+            float decoded[32];
+            traits->to_float(q, decoded, 32);
+            for (float value : decoded) {
+                errors += value != 0.0f;
+            }
+        }
+    }
+    const uint8_t zero[14] = {};
+    for (float value : { std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN() }) {
+        x[31] = value;
+        traits->from_float_ref(x, q, 32);
+        errors += memcmp(q, zero, sizeof(q)) != 0;
+        memset(q, 0xff, sizeof(q));
+        ggml_quantize_chunk(type, x, q, 0, 1, 32, weights);
+        errors += memcmp(q, zero, sizeof(q)) != 0;
+    }
+    if (errors || verbose) {
+        printf("chiral_35 block bytes, scales and non-finite weights: %s (%d errors)\n", RESULT_STR[errors != 0], errors);
+    }
+    return errors;
+}
+
 // Weights that are already ternary with one scale per 128 elements must survive a
 // PTQ1_0 round trip exactly. The scales are exact in fp16, so any difference is a codec bug.
 static int test_ptq1_0_roundtrip(bool verbose) {
@@ -585,6 +918,10 @@ int main(int argc, char * argv[]) {
     num_failed += test_vec_dot_q8_0_nrc2_cancel(verbose);
     num_failed += test_quantize_imatrix_degenerate(verbose);
     num_failed += test_ptq1_0_roundtrip(verbose);
+    num_failed += test_chiral_35(verbose);
+    num_failed += test_chiral_exact(verbose, GGML_TYPE_CHIRAL_35, quantize_row_chiral_35_weighted_ref);
+    num_failed += test_chiral_45(verbose);
+    num_failed += test_chiral_exact(verbose, GGML_TYPE_CHIRAL_45, quantize_row_chiral_45_weighted_ref);
 
     if (num_failed || verbose) {
         printf("%d tests failed\n", num_failed);

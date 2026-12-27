@@ -1022,6 +1022,16 @@ void llama_context::sched_sync_family() {
     }
 }
 
+static bool require_1m_kv(const llama_memory_params & mem, const llama_cparams & cp, const llama_model & model) {
+    return model.arch == LLM_ARCH_QWEN4EXP && model.hparams.indexer_kpool > 0 &&
+        cp.n_seq_max == 1 && cp.n_ctx_seq >= 1048576 && mem.type_k == mem.type_v &&
+        (mem.type_k == GGML_TYPE_Q4_0 || mem.type_k == GGML_TYPE_Q8_0 || mem.type_k == GGML_TYPE_CHIRAL_35);
+}
+
+static bool require_native_kv(const llama_memory_params & mem, const llama_cparams & cp, const llama_model & model) {
+    return mem.type_k == GGML_TYPE_CHIRAL_35 || mem.type_v == GGML_TYPE_CHIRAL_35 || require_1m_kv(mem, cp, model);
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1079,6 +1089,16 @@ void llama_context::sched_reserve() {
 
     // auto flash attention is resolved only in the first reserve, before anything is stored in the memory
     const bool fa_auto_disabled = resolve_fused_ops(mctx.get(), n_seqs);
+
+    if (require_native_kv(params_mem, cparams, model)) {
+        if (!cparams.flash_attn || !cparams.offload_kqv || params_mem.type_k != params_mem.type_v) {
+            throw std::runtime_error("native quantized KV requires matching K/V types, GPU KV offload and FlashAttention");
+        }
+        if (require_1m_kv(params_mem, cparams, model) &&
+                (!cparams.fused_kv_rows || !cparams.fused_top_k_mask)) {
+            throw std::runtime_error("1M quantized QSA requires FlashAttention with KV row lists and fused top-k masking");
+        }
+    }
 
     // the memory was created before auto flash attention was resolved, with V laid out for flash attention;
     // without it that layout costs a full V transpose per layer and token, so recreate the (still empty) memory
@@ -3460,6 +3480,22 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
 
+    if (gf && require_native_kv(params_mem, cparams, model)) {
+        for (const auto & node : res->get_fused_nodes()) {
+            if (node.op != LLM_FUSED_OP_FLASH_ATTN && node.op != LLM_FUSED_OP_FLASH_ATTN_KV_ROWS) {
+                continue;
+            }
+            const auto * fa = node.tensor;
+            auto * dev = model.dev_layer(node.il);
+            if (!dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "CUDA") != 0 ||
+                    !ggml_backend_dev_supports_op(dev, fa) ||
+                    ggml_backend_buft_get_alloc_size(ggml_backend_dev_buffer_type(dev), fa) != ggml_nbytes(fa)) {
+                throw std::runtime_error(format("layer %d needs native CUDA FlashAttention without FP16 KV copies, check GPU and GGML_CUDA_FA_QUANTS=%s-%s",
+                        node.il, ggml_type_name(params_mem.type_k), ggml_type_name(params_mem.type_v)));
+            }
+        }
+    }
+
     // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
     for (auto & backend : backends) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
@@ -4642,6 +4678,16 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     if (memory) {
         for (const auto & [buft, size] : memory->memory_breakdown()) {
             ret[buft].context += size;
+        }
+    }
+    for (const auto * res : { gf_res_prev[0].get(), gf_res_prev[1].get(), gf_res_reserve.get() }) {
+        if (!res) {
+            continue;
+        }
+        for (const auto & input : res->inputs) {
+            if (auto * buf = input->resident_buffer()) {
+                ret[ggml_backend_buffer_get_type(buf)].context += ggml_backend_buffer_get_size(buf);
+            }
         }
     }
     if (moe_cache) {

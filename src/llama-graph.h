@@ -117,6 +117,9 @@ public:
 
     virtual ~llm_graph_input_i() = default;
 
+    // Only report storage owned by this input outside the scheduler.
+    virtual ggml_backend_buffer_t resident_buffer() const { return nullptr; }
+
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
     // return true if the resulting input tensors using the provided graph parameters would be

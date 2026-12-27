@@ -304,6 +304,15 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // do not quantize expert gating tensors
     quantize &= name.find("ffn_gate_inp.weight") == std::string::npos;
 
+    if (params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 || params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+        quantize &= name.find("hc_attn_mix.weight")         == std::string::npos;
+        quantize &= name.find("hc_ffn_mix.weight")          == std::string::npos;
+        quantize &= name.find("ffn_gate_inp_shexp.weight") == std::string::npos;
+        quantize &= name.find("_norm")                    == std::string::npos;
+        quantize &= name.find(".indexer.")                == std::string::npos;
+        quantize &= name.find("conv1d")                   == std::string::npos;
+    }
+
     // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
     quantize &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
 
@@ -539,6 +548,72 @@ static double bits_per_weight(ggml_type t) {
 // select the target tensor type based on tensor category, ftype, and model arch
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
+
+    if (ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 || ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+        if (category == TENSOR_CATEGORY_OUTPUT) {
+            return GGML_TYPE_Q6_K;
+        }
+        if (category == TENSOR_CATEGORY_ATTENTION_QKV) {
+            return GGML_TYPE_Q4_K;
+        }
+        if (name == "per_layer_token_embd.weight" ||
+            name.find(".ssm_beta.weight")       != std::string::npos ||
+            name.find(".ssm_alpha.weight")      != std::string::npos ||
+            name.find(".ssm_beta_alpha.weight") != std::string::npos) {
+            return GGML_TYPE_Q8_0;
+        }
+        if (qs.model.hparams.n_expert > 1) {
+            if (qs.model.arch == LLM_ARCH_QWEN4EXP) {
+                static const std::regex split_ffn(R"(blk\.[0-9]+\.hc_ffn_(down|inject)\.weight)");
+                static const std::regex split_attn(R"(blk\.[0-9]+\.(hc_attn_(down|inject)|attn_gate)\.weight)");
+                if (std::regex_match(name, split_ffn)) {
+                    return GGML_TYPE_Q6_K;
+                }
+                if (std::regex_match(name, split_attn)) {
+                    return GGML_TYPE_Q4_K;
+                }
+            }
+            // Keep routed experts at the default precision and protect projections shared by all tokens.
+            if (category == TENSOR_CATEGORY_ATTENTION_V ||
+                name.find(".ffn_down_shexp.weight")     != std::string::npos ||
+                name.find(".hc_ffn_down_inject.weight") != std::string::npos) {
+                return GGML_TYPE_Q6_K;
+            }
+            if (category == TENSOR_CATEGORY_TOKEN_EMBD ||
+                category == TENSOR_CATEGORY_ATTENTION_Q ||
+                category == TENSOR_CATEGORY_ATTENTION_K ||
+                category == TENSOR_CATEGORY_ATTENTION_OUTPUT ||
+                name == "output_hc_down.weight" || name == "output_hc_up.weight" ||
+                name.find(".ssm_out.weight")             != std::string::npos ||
+                name.find(".ffn_gate_shexp.weight")      != std::string::npos ||
+                name.find(".ffn_up_shexp.weight")        != std::string::npos ||
+                name.find(".hc_attn_down_inject.weight") != std::string::npos ||
+                name.find(".hc_attn_up.weight")          != std::string::npos ||
+                name.find(".hc_ffn_up.weight")           != std::string::npos ||
+                name.find(".nextn.hc_head_down.weight")  != std::string::npos ||
+                name.find(".nextn.hc_head_up.weight")    != std::string::npos ||
+                name.find(".ple_key.weight")             != std::string::npos ||
+                name.find(".ple_value.weight")           != std::string::npos ||
+                name.find(".nextn.eh_proj.weight")       != std::string::npos) {
+                return GGML_TYPE_Q4_K;
+            }
+        } else if (category == TENSOR_CATEGORY_ATTENTION_V) {
+            const auto & hp = qs.model.hparams;
+            unsigned il = 0;
+            const bool layer = sscanf(name.c_str(), "blk.%u.", &il) == 1 && il < hp.n_layer_all;
+            const bool qsa = layer && qs.model.arch == LLM_ARCH_QWEN4EXP && hp.dsv4_compress_ratios[il] > 0;
+            if (qsa || hp.n_gqa(layer ? il : 0) >= 4) {
+                return GGML_TYPE_Q4_K;
+            }
+        }
+        if (ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45 && qs.model.arch == LLM_ARCH_QWEN4EXP && qs.model.hparams.n_expert > 1) {
+            static const std::regex routed(R"(blk\.[0-9]+\.ffn_(down|up|gate|gate_up)_exps\.weight)");
+            if (!std::regex_match(name, routed)) {
+                return GGML_TYPE_CHIRAL_35;
+            }
+        }
+        return new_type;
+    }
 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
@@ -3370,6 +3445,8 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0:  return GGML_TYPE_PTQ1_0;
+        case LLAMA_FTYPE_MOSTLY_CHIRAL_35: return GGML_TYPE_CHIRAL_35;
+        case LLAMA_FTYPE_MOSTLY_CHIRAL_45: return GGML_TYPE_CHIRAL_45;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;
@@ -3451,10 +3528,17 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         if (values_data) {
             LLAMA_LOG_INFO("%s: have importance matrix data with %d entries", __func__, (int)values_data->size());
             qs.has_imatrix = true;
-            // check imatrix for nans or infs
-            for (const auto & kv : * values_data) {
-                for (float f : kv.second) {
-                    if (!std::isfinite(f)) { throw std::runtime_error(format("imatrix contains non-finite value %f\n", f)); }
+            for (auto & kv : vdata) {
+                auto & weights = kv.second;
+                for (size_t j = 0; j < weights.size(); ++j) {
+                    if (std::isfinite(weights[j])) { continue; }
+                    if (ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_35 && ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+                        throw std::runtime_error(format("imatrix contains non-finite value %f\n", weights[j]));
+                    }
+                    const size_t block = ggml_blck_size(llama_ftype_get_default_type(ftype));
+                    const size_t start = j / block * block;
+                    LLAMA_LOG_WARN("%s: non-finite imatrix for %s at %zu, using uniform block weights\n", __func__, kv.first.c_str(), j);
+                    std::fill(weights.begin() + start, weights.begin() + std::min(start + block, weights.size()), 1.0f);
                 }
             }
         }

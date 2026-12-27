@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chiral-35.cuh"
+#include "chiral-45.cuh"
 #include "common-float.cuh"
 #include "common-reduce.cuh"
 
@@ -312,6 +314,110 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_q4_1 * bxi = (const block_q4_1 *) x + kbx0 + i*stride + kbxd;
 
         x_dm[i*sram_stride + kbxd] = bxi->dm;
+    }
+}
+
+template <int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_chiral_35(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ tile, int kbx0, int i_max, int stride, int remaining) {
+    constexpr ggml_type type = GGML_TYPE_CHIRAL_35;
+    constexpr int pitch = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int threads = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+    constexpr int groups = MMQ_ITER_K / 8;
+    const int tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
+    const int lane = tid % groups;
+    const int kb = lane / 4;
+    // A lane has the same K block in all rows. Clear missing blocks once on the last tile.
+    if (kb >= remaining) {
+#pragma unroll 1
+        for (int i = tid / groups; i < I; i += threads / groups) {
+            int * row = tile + i*pitch;
+            row[2*lane + 0] = 0;
+            row[2*lane + 1] = 0;
+            if (lane % 4 == 0) {
+                row[2*MMQ_TILE_NE_K + kb + (staggered ? (i/8)%4 : 0)] = 0;
+            }
+        }
+        return;
+    }
+
+    static_assert(I % (threads / groups) == 0, "each lane must load the same number of rows");
+    // Limit live rows for the largest Blackwell tile.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+    constexpr bool large_tile = J == 128;
+#else
+    constexpr bool large_tile = false;
+#endif
+    constexpr int unroll_rows = large_tile && !fallback ? 1 : 2;
+#pragma unroll unroll_rows
+    for (int i0 = large_tile ? tid / groups : 0; i0 < I; i0 += threads / groups) {
+        const int i = large_tile ? i0 : i0 + tid / groups;
+        const int src = fallback ? min(i, i_max) : i;
+        const block_chiral_35 & b = ggml_cuda_mmq_x_row<block_chiral_35, has_fusion>(x, x_gate, kbx0, src, stride)[kb];
+        int scale;
+        const int2 q = chiral_35_unpack_aligned(b, lane % 4, scale);
+        int * row = tile + i*pitch;
+        if constexpr (pitch % 2 == 0) {
+            ((int2 *) row)[lane] = q;
+        } else {
+            row[2*lane + 0] = q.x;
+            row[2*lane + 1] = q.y;
+        }
+        if (lane % 4 == 0) {
+            ((float *) (row + 2*MMQ_TILE_NE_K))[kb + (staggered ? (i/8)%4 : 0)] = chiral_35_scale(scale);
+        }
+    }
+}
+
+template <int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_chiral_45(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ tile, int kbx0, int i_max, int stride, int remaining) {
+    constexpr ggml_type type = GGML_TYPE_CHIRAL_45;
+    constexpr int pitch = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    constexpr int I = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int threads = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8);
+    constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+    constexpr int groups = MMQ_ITER_K / 8;
+    const int tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
+    const int lane = tid % groups;
+    const int kb = lane / 4;
+    // A lane has the same K block in all rows. Clear missing blocks once on the last tile.
+    if (kb >= remaining) {
+#pragma unroll 1
+        for (int i = tid / groups; i < I; i += threads / groups) {
+            int * row = tile + i*pitch;
+            row[2*lane + 0] = 0;
+            row[2*lane + 1] = 0;
+            if (lane % 4 == 0) {
+                row[2*MMQ_TILE_NE_K + kb + (staggered ? (i/8)%4 : 0)] = 0;
+            }
+        }
+        return;
+    }
+
+    static_assert(I % (threads / groups) == 0, "each lane must load the same number of rows");
+#if __CUDA_ARCH__ == GGML_CUDA_CC_BLACKWELL
+    constexpr int unroll_rows = fallback && J == 128 ? 1 : 2;
+#pragma unroll unroll_rows
+#else
+#pragma unroll 2
+#endif
+    for (int i0 = 0; i0 < I; i0 += threads / groups) {
+        const int i = i0 + tid / groups;
+        const int src = fallback ? min(i, i_max) : i;
+        const block_chiral_45 * blocks = ggml_cuda_mmq_x_row<block_chiral_45, has_fusion>(x, x_gate, kbx0, src, stride);
+        int scale;
+        const int2 q = chiral_45_unpack_aligned(blocks[kb], lane % 4, scale);
+        int * row = tile + i*pitch;
+        if constexpr (pitch % 2 == 0) {
+            ((int2 *) row)[lane] = q;
+        } else {
+            row[2*lane + 0] = q.x;
+            row[2*lane + 1] = q.y;
+        }
+        if (lane % 4 == 0) {
+            ((float *) (row + 2*MMQ_TILE_NE_K))[kb + (staggered ? (i/8)%4 : 0)] = chiral_45_scale(scale);
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "convert.cuh"
+#include "chiral-35.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
 
@@ -429,6 +430,41 @@ static __device__ __forceinline__ void dequantize_V_q8_0(const void * GGML_CUDA_
     }
 }
 
+// Each lane needs four indices. Read only the two bytes that contain its 12 bits, even for unaligned views.
+static __device__ __forceinline__ int fattn_chiral_35_unpack_word(const block_chiral_35 & b, int word, int & scale) {
+    const uint32_t hdr = b.scale_e5m3 | (uint32_t(b.sel) << 8);
+    const uint8_t * q = b.qs + (3*word)/2;
+    const uint32_t bits = (q[0] | (uint32_t(q[1]) << 8)) >> (4*(word & 1));
+    return chiral_35_decode(hdr, bits, word/2, scale).x;
+}
+
+template <typename T, int ne>
+static __device__ __forceinline__ void dequantize_V_chiral_35(const void * vx, void * dst, const int64_t i0) {
+    static_assert(ne == 4 || ne == 8, "bad ne");
+    int scale;
+    const block_chiral_35 & b = ((const block_chiral_35 *) vx)[i0/32];
+    int2 q;
+    if constexpr (ne == 4) {
+        q.x = fattn_chiral_35_unpack_word(b, (i0%32)/4, scale);
+    } else {
+        q = chiral_35_unpack(b, (i0%32)/8, scale);
+    }
+    const float d = chiral_35_scale(scale);
+#pragma unroll
+    for (int i = 0; i < ne; i += 2) {
+        const int word = i < 4 ? q.x : q.y;
+        const int shift = 8*(i & 3);
+        const float2 v = make_float2(d*int8_t(word >> shift), d*int8_t(word >> (shift + 8)));
+        if constexpr (std::is_same_v<T, half>) {
+            ((half2 *) dst)[i/2] = __floats2half2_rn(
+                    fminf(65504.0f, fmaxf(-65504.0f, v.x)),
+                    fminf(65504.0f, fmaxf(-65504.0f, v.y)));
+        } else {
+            ((float2 *) dst)[i/2] = v;
+        }
+    }
+}
+
 // Quantized K/V data is dequantized while it is loaded, the tile has the same layout as for FP16 data.
 // KV points to the first block of a row, stride_KV is the number of blocks per row and j_0 is the first value to load.
 // dequantize_KV writes ne values per call.
@@ -506,6 +542,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q8_0, half2, 8, dequantize_V_q8_0<half, 8>> {};
 
 template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_chiral_35, half2> :
+    flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_chiral_35, half2, 8, dequantize_V_chiral_35<half, 8>> {};
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check, bool KV_indirection>
 struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, KV_indirection, false, block_q4_0, float> :
     flash_attn_load_tile_dequant<warp_size, nwarps, I, J, stride_tile, oob_check, KV_indirection, block_q4_0, float, 4, dequantize_V_q4_0<float, 4>> {};
 
@@ -539,6 +579,8 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
         return block_q4_0{};
     } else if constexpr (type == GGML_TYPE_Q8_0) {
         return block_q8_0{};
+    } else if constexpr (type == GGML_TYPE_CHIRAL_35) {
+        return block_chiral_35{};
     } else {
         static_assert(type == -1, "bad type");
     }

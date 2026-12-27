@@ -117,14 +117,19 @@ struct ggml_cuda_mmq_config {
     }
 };
 
+// Chiral and Q5_0 unpack eight weights per thread into the same Q8_0 tile.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_config_matches(ggml_type type, ggml_type entry) {
+    return (type == GGML_TYPE_CHIRAL_35 || type == GGML_TYPE_CHIRAL_45 ? GGML_TYPE_Q5_0 : type) == entry;
+}
+
 #define CASE(type_, nthreads_, occupancy_, I_, J_, sram_layout_, K_vram_, stream_k_, fallback_)                                           \
-    if (type == (type_) && J == (J_) && fallback == (fallback_)) {                                                                        \
+    if (ggml_cuda_mmq_config_matches(type, type_) && J == (J_) && fallback == (fallback_)) {                                              \
         static_assert((nthreads_) %  32 == 0 && (nthreads_)       <= 512, "bad nthreads");                                                \
         static_assert(                          (occupancy_)      <=   8, "bad occupancy");                                               \
         static_assert((I_)        %  32 == 0,                             "bad I");                                                       \
         static_assert((J_)        %   8 == 0 && (J_)              <= 128, "bad J");                                                       \
         static_assert((K_vram_)   % 256 == 0,                             "bad K_vram");                                                  \
-        return ggml_cuda_mmq_config((type_), (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_)); \
+        return ggml_cuda_mmq_config(type, (nthreads_), (occupancy_), (I_), (J_), (sram_layout_), (K_vram_), (stream_k_), (fallback_));    \
     }                                                                                                                                     \
 
 #include "mmq-config-pascal-older.cuh"
@@ -352,6 +357,8 @@ extern DECL_MMQ_CASE(GGML_TYPE_TQ1_0);
 extern DECL_MMQ_CASE(GGML_TYPE_TQ2_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q4_1);
+extern DECL_MMQ_CASE(GGML_TYPE_CHIRAL_35);
+extern DECL_MMQ_CASE(GGML_TYPE_CHIRAL_45);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_0);
 extern DECL_MMQ_CASE(GGML_TYPE_Q5_1);
 extern DECL_MMQ_CASE(GGML_TYPE_Q8_0);

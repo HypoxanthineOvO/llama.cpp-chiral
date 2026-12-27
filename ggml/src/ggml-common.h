@@ -75,6 +75,10 @@ typedef sycl::half2 ggml_half2;
 
 #if defined(GGML_COMMON_DECL)
 
+#if !defined(GGML_COMMON_DECL_METAL)
+#include <stddef.h>
+#endif
+
 #ifndef __cplusplus
 #if !defined(__STDC_VERSION__) || (__STDC_VERSION__ < 202311L)
 #if defined(__clang__)
@@ -140,6 +144,12 @@ typedef sycl::half2 ggml_half2;
 
 #define QI8_0 (QK8_0 / (4 * QR8_0))
 #define QR8_0 1
+
+#define QI_CHIRAL_35 (QK_CHIRAL_35 / (4 * QR_CHIRAL_35))
+#define QR_CHIRAL_35 1
+
+#define QI_CHIRAL_45 (QK_CHIRAL_45 / (4 * QR_CHIRAL_45))
+#define QR_CHIRAL_45 1
 
 #define QI8_1 (QK8_1 / (4 * QR8_1))
 #define QR8_1 1
@@ -311,6 +321,30 @@ typedef struct {
     ggml_half d;
 } block_tq2_0;
 static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+// With a 4-byte aligned base, 14-byte blocks alternate offsets 0 and 2 mod 4, as in Q5_0 and IQ3_S.
+#define QK_CHIRAL_35 32
+typedef struct {
+    uint8_t scale_e5m3;
+    uint8_t sel;
+    uint8_t qs[12];
+} block_chiral_35;
+static_assert(sizeof(block_chiral_35) == 14, "wrong chiral_35 block size/padding");
+#if !defined(GGML_COMMON_DECL_METAL)
+static_assert(offsetof(block_chiral_35, qs) == 2, "wrong chiral_35 payload offset");
+#endif
+
+#define QK_CHIRAL_45 32
+typedef struct {
+    uint8_t scale_e5m3;
+    uint8_t sel;
+    uint8_t qs[16];
+} block_chiral_45;
+static_assert(sizeof(block_chiral_45) == 18, "wrong chiral_45 block size/padding");
+#if !defined(GGML_COMMON_DECL_METAL)
+static_assert(offsetof(block_chiral_45, sel) == 1, "wrong chiral_45 selector offset");
+static_assert(offsetof(block_chiral_45, qs) == 2, "wrong chiral_45 payload offset");
+#endif
 
 // Same trit packing as TQ1_0, with one scale per 128 weights instead of per 256
 #define QK_PTQ1_0 128

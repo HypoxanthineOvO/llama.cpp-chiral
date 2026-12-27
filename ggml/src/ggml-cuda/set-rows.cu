@@ -4,6 +4,27 @@
 #include "set-rows.cuh"
 #include "cpy-utils.cuh"
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+#include "chiral-35-kv.cuh"
+
+template <typename T, typename I>
+static __global__ void k_set_rows_chiral_35(const char * src, const char * ids, uint8_t * dst, int64_t count,
+        chiral_35_layout x, chiral_35_layout y, int64_t ni1, int64_t ni2, size_t si0, size_t si1, size_t si2) {
+    const int64_t b = int64_t(blockIdx.x)*4 + threadIdx.x/32;
+    if (b >= count) {
+        return;
+    }
+    const int64_t row = b/x.n0;
+    const int64_t i2 = row/x.n1%x.n2;
+    const int64_t i3 = row/x.n1/x.n2;
+    ggml_cuda_pdl_sync();
+    const I id = *(const I *)(ids + row%x.n1*si0 + i2%ni1*si1 + i3%ni2*si2);
+    const T * values = (const T *)(src + x.offset(b, 32*sizeof(T)));
+    quantize_row_chiral_35_cuda(ggml_cuda_cast<float>(values[threadIdx.x%32]),
+            dst + id*y.s1 + i2*y.s2 + i3*y.s3 + b%x.n0*sizeof(block_chiral_35));
+}
+#endif
+
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
 // Generic quantized set_rows kernel template
@@ -239,6 +260,16 @@ static void set_rows_cuda(ggml_backend_cuda_context & ctx, const ggml_tensor * s
 
     cudaStream_t stream = ctx.stream();
 
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    if (dst->type == GGML_TYPE_CHIRAL_35) {
+        const int64_t count = ggml_nelements(src0)/32;
+        k_set_rows_chiral_35<src_t, idx_t><<<(count + 3)/4, 128, 0, stream>>>(
+                (const char *) src0_d, (const char *) src1_d, (uint8_t *) dst->data, count,
+                chiral_35_layout(src0), chiral_35_layout(dst), ne11, ne12, nb10, nb11, nb12);
+        return;
+    }
+#endif
 
     if (dst->type == GGML_TYPE_F32) {
         set_rows_cuda(

@@ -11,3 +11,8 @@ if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
 endif()
+
+if (LLAMA_CHIRAL_OFFLINE)
+    target_sources(llama-imatrix PRIVATE chiral-gram.cpp)
+    target_link_libraries(llama-imatrix PRIVATE chiral-offline)
+endif()

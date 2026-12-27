@@ -98,6 +98,8 @@ BYTESWAP_FIELDS: dict[GGMLQuantizationType, tuple[tuple[int, type[np.unsignedint
     GGMLQuantizationType.TQ1_0:  ((52,  np.uint16),),                                 # d
     GGMLQuantizationType.TQ2_0:  ((64,  np.uint16),),                                 # d
     GGMLQuantizationType.PTQ1_0: ((26,  np.uint16),),                                 # d
+    GGMLQuantizationType.CHIRAL_35: (),
+    GGMLQuantizationType.CHIRAL_45: (),
     GGMLQuantizationType.MXFP4:  (),                                                  # noop
     GGMLQuantizationType.NVFP4:  (),                                                  # noop
     GGMLQuantizationType.F8_E4M3: (),                                                 # noop

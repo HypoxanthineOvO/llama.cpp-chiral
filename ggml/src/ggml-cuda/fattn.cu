@@ -486,7 +486,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     const ggml_tensor * Q = dst->src[0];
 
 #if !defined(GGML_USE_MUSA)
-    if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+    if constexpr (type_K == GGML_TYPE_F16 && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
         // a sparse variant at the full tile width gathers the union of its queries once, prefer it for large batches
         constexpr bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
         if (!(has_wide_sparse && Q->ne[1] > 32/ncols2) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
@@ -774,18 +774,43 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_head_size(ggml_backend_cuda_
     }
 }
 
-static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+using native_mma_case = void (*)(ggml_backend_cuda_context &, ggml_tensor *);
+
+static native_mma_case ggml_cuda_native_mma_case(int cc, const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
-
-    if constexpr (GGML_CUDA_FA_F16_F16) {
-        if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
-            ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-            return;
+    const int64_t d = K->ne[0];
+    if (!GGML_CUDA_FA_NATIVE_MMA || !ampere_mma_available(cc) || (d != 128 && d != 256) ||
+            V->ne[0] != d || K->type != V->type || ggml_flash_attn_ext_bias_is_indexed(dst) ||
+            (V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs)))) {
+        return nullptr;
+    }
+    for (const ggml_tensor * t : {K, V}) {
+        const size_t bs = ggml_type_size(t->type);
+        if (t->nb[0] != bs || t->nb[1]%bs || t->nb[2]%bs || t->nb[3]%bs ||
+                (t->type != GGML_TYPE_CHIRAL_35 && t->view_offs%2)) {
+            return nullptr;
         }
     }
+#define NATIVE_MMA_CASE(T) \
+    if constexpr (GGML_CUDA_FA_NATIVE_MMA && GGML_CUDA_FA_##T##_##T) { \
+        if (K->type == GGML_TYPE_##T) { \
+            return d == 128 ? ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<128, 128, GGML_TYPE_##T, GGML_TYPE_##T> \
+                            : ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2<256, 256, GGML_TYPE_##T, GGML_TYPE_##T>; \
+        } \
+    }
+    NATIVE_MMA_CASE(Q4_0)
+    NATIVE_MMA_CASE(Q8_0)
+    NATIVE_MMA_CASE(CHIRAL_35)
+#undef NATIVE_MMA_CASE
+    return nullptr;
+}
 
-    // Fallback: convert K and V to F16.
+static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (auto launch = ggml_cuda_native_mma_case(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        launch(ctx, dst);
+        return;
+    }
     ggml_cuda_flash_attn_ext_mma_f16_switch_head_size<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
 }
 
@@ -807,6 +832,8 @@ typedef void (* fattn_vec_case_t)(ggml_backend_cuda_context & ctx, ggml_tensor *
 static fattn_vec_case_t ggml_cuda_get_fattn_vec_case(const int64_t head_size, const ggml_type type_K_in, const ggml_type type_V_in) {
     const ggml_type type_K = type_K_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_K_in;
     const ggml_type type_V = type_V_in == GGML_TYPE_F32 ? GGML_TYPE_F16 : type_V_in;
+    FATTN_VEC_CASE(128, CHIRAL_35, CHIRAL_35)
+    FATTN_VEC_CASE(256, CHIRAL_35, CHIRAL_35)
     FATTN_VEC_CASES_ALL_D(F16,  F16)
     FATTN_VEC_CASES_ALL_D(Q4_0, F16)
     FATTN_VEC_CASES_ALL_D(Q4_1, F16)
@@ -922,6 +949,7 @@ static bool ggml_cuda_fattn_kv_type_supported(const ggml_type type) {
         case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_F8_E4M3:
+        case GGML_TYPE_CHIRAL_35:
             return true;
         default:
             return false;
@@ -1023,6 +1051,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             return BEST_FATTN_KERNEL_NONE;
     }
 
+    if ((K->type == GGML_TYPE_CHIRAL_35 || V->type == GGML_TYPE_CHIRAL_35) && !ggml_cuda_native_mma_case(cc, dst)) {
+        return BEST_FATTN_KERNEL_NONE;
+    }
+
     if (!ggml_cuda_fattn_kv_type_supported(K->type) || !ggml_cuda_fattn_kv_type_supported(V->type)) {
         return BEST_FATTN_KERNEL_NONE;
     }
@@ -1075,7 +1107,6 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         float logit_softcap = 0.0f;
         memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
 
-        // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
         const bool vec_rows = n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
@@ -1102,7 +1133,7 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             const bool quantized = ggml_is_quantized(K->type) || ggml_is_quantized(V->type);
 
             // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4, a quantized K/V needs a row converter
-            const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 &&
+            const bool sparse_decode = gqa_opt_applies && gqa_ratio > 4 && !ggml_cuda_native_mma_case(cc, dst) &&
                 (!quantized || (ggml_get_to_fp16_rows_cuda(K->type) && ggml_get_to_fp16_rows_cuda(V->type))) &&
                 ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(K->ne[0], V->ne[0], 1, 8) &&
                 ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 8);
@@ -1229,8 +1260,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_MMA_F16:
-            need_f16_K = true;
-            need_f16_V = true;
+            need_f16_K = !ggml_cuda_native_mma_case(ggml_cuda_info().devices[device].cc, dst);
+            need_f16_V = need_f16_K;
             break;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;

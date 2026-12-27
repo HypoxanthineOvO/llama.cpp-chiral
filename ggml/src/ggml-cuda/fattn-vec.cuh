@@ -295,7 +295,9 @@ static __global__ void flash_attn_ext_vec(
             KQ_max_new[j] = KQ_max[j];
         }
 
-#pragma unroll
+        // Limit the number of Chiral rows decoded at once to avoid register spills.
+        constexpr int unroll_K = type_K == GGML_TYPE_CHIRAL_35 ? 4 : nthreads_KQ;
+#pragma unroll unroll_K
         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
             const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
@@ -359,7 +361,8 @@ static __global__ void flash_attn_ext_vec(
 
         ggml_cuda_syncwarp(); // Needed for KQ synchronization.
 
-#pragma unroll
+        constexpr int unroll_V = type_V == GGML_TYPE_CHIRAL_35 ? 4 : WARP_SIZE / V_cols_per_iter;
+#pragma unroll unroll_V
         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
             const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
@@ -422,12 +425,13 @@ static __global__ void flash_attn_ext_vec(
     if (sinks && blockIdx.y == 0) {
         const float sink = sinks[head];
 
+        // Keep the column index constant so the Chiral accumulators stay in registers.
+        constexpr bool static_cols = type_K == GGML_TYPE_CHIRAL_35 && ncols > 1;
 #pragma unroll
-        for (int j0 = 0; j0 < ncols; j0 += nwarps) {
-            const int j = j0 + threadIdx.y;
-
-            if (j0 + nwarps > ncols && j >= ncols) {
-                break;
+        for (int j0 = 0; j0 < ncols; j0 += static_cols ? 1 : nwarps) {
+            const int j = static_cols ? j0 : j0 + threadIdx.y;
+            if (static_cols ? j % nwarps != threadIdx.y : j >= ncols) {
+                continue;
             }
 
             const float kqmax_new_j = fmaxf(sink, KQ_max[j]);
@@ -641,6 +645,9 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16); \
     extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F8_E4M3); \
+
+extern DECL_FATTN_VEC_CASE(128, GGML_TYPE_CHIRAL_35, GGML_TYPE_CHIRAL_35);
+extern DECL_FATTN_VEC_CASE(256, GGML_TYPE_CHIRAL_35, GGML_TYPE_CHIRAL_35);
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)

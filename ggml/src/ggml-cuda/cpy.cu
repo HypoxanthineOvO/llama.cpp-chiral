@@ -466,6 +466,26 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
 
     size_t mc_width = 0, mc_height = 0, mc_spitch = 0, mc_dpitch = 0;
 
+    if ((src0->type == GGML_TYPE_CHIRAL_35 || src0->type == GGML_TYPE_CHIRAL_45) && src1->type != src0->type) {
+        const auto convert = [&](auto * dst, auto cont, auto nc) {
+            if (contiguous_srcs) {
+                cont(src0_ddc, dst, ne, main_stream);
+            } else {
+                nc(src0_ddc, dst, ne00, ne01, ne02, src0->ne[3], nb01/nb00, nb02/nb00, nb03/nb00, main_stream);
+            }
+        };
+        switch (src1->type) {
+            case GGML_TYPE_F32:
+                return convert((float *) src1_ddc, ggml_get_to_fp32_cuda(src0->type), ggml_get_to_fp32_nc_cuda(src0->type));
+            case GGML_TYPE_F16:
+                return convert((half *) src1_ddc, ggml_get_to_fp16_cuda(src0->type), ggml_get_to_fp16_nc_cuda(src0->type));
+            case GGML_TYPE_BF16:
+                return convert((nv_bfloat16 *) src1_ddc, ggml_get_to_bf16_cuda(src0->type), ggml_get_to_bf16_nc_cuda(src0->type));
+            default:
+                GGML_ABORT("unsupported destination type");
+        }
+    }
+
     if (src0->type == src1->type && contiguous_srcs) {
         GGML_ASSERT(ggml_nbytes(src0) == ggml_nbytes(src1));
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)

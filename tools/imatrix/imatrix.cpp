@@ -1,4 +1,7 @@
 #include "llama.h"
+#ifdef LLAMA_CHIRAL_OFFLINE
+#include "chiral-gram.h"
+#endif
 
 #include "arg.h"
 #include "common.h"
@@ -132,6 +135,40 @@ static std::string filter_tensor_name(const char * name) {
     return wname;
 }
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+static std::unique_ptr<chiral::collector> gram;
+
+static bool collect_gram(ggml_tensor * node, bool ask, void *) {
+    if (node->op != GGML_OP_MUL_MAT_ID || gram->failed) {
+        return false;
+    }
+    auto name = filter_tensor_name(node->src[0]->name);
+    unsigned l;
+    int end = 0;
+    if (sscanf(name.c_str(), "blk.%u.ffn_%n", &l, &end) != 1 || !end || l >= gram->h.dims.layers) {
+        return false;
+    }
+    auto suffix = name.substr(end);
+    bool down = suffix == "down_exps.weight";
+    bool gate = suffix == "gate_exps.weight";
+    bool up = suffix == "up_exps.weight" || suffix == "gate_up_exps.weight";
+    bool sample_gate = gate && gram->probe[l][1] == chiral::digest{};
+    if (!down && (gram->h.kind >= chiral::down_full || (!up && !sample_gate))) {
+        return false;
+    }
+    if (!ask) {
+        try {
+            gram->collect(l, down, node, gate);
+        } catch (const std::exception & e) {
+            LOG_ERR("gram %s: %s\n", name.c_str(), e.what());
+            gram->failed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+#endif
 static void process_tensor_name(const std::string & input, std::string & layer, std::string & tensor) {
     layer.clear();
     tensor.clear();
@@ -1508,8 +1545,14 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
         tokens.erase(tokens.begin(), tokens.begin() + params.i_chunk*n_ctx);
     }
 
-    if (int(tokens.size()) < 2*n_ctx) {
-        LOG_ERR("%s: you need at least %d tokens for a context of %d tokens\n", __func__, 2*n_ctx, n_ctx);
+    size_t minimum = 2 * size_t(n_ctx);
+#ifdef LLAMA_CHIRAL_OFFLINE
+    if (gram) {
+        minimum = n_ctx;
+    }
+#endif
+    if (tokens.size() < minimum) {
+        LOG_ERR("%s: you need at least %zu tokens for a context of %d tokens\n", __func__, minimum, n_ctx);
         LOG_ERR("%s: the data file you provided tokenizes to only %zu tokens\n", __func__, tokens.size());
         return false;
     }
@@ -1525,6 +1568,21 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
     const int n_chunk_max = tokens.size() / n_ctx;
 
     const int n_chunk = params.n_chunks < 0 ? n_chunk_max : std::min(params.n_chunks, n_chunk_max);
+#ifdef LLAMA_CHIRAL_OFFLINE
+    if (gram) {
+        if (n_chunk <= 0 || (params.n_chunks > 0 && n_chunk != params.n_chunks)) {
+            LOG_ERR("gram requested %d full chunks, got %d (%zu tokens)\n", params.n_chunks, n_chunk, tokens.size());
+            return false;
+        }
+        gram->h.chunks = n_chunk;
+        std::vector<llama_token> used(tokens.begin(), tokens.begin() + size_t(n_chunk)*n_ctx);
+        if (add_bos) {
+            for (int i = 0; i < n_chunk; ++i) { used[i*n_ctx] = llama_vocab_bos(vocab); }
+        }
+        gram->h.bos = add_bos;
+        gram->h.tokens = chiral::hash(used.data(), used.size()*sizeof(llama_token));
+    }
+#endif
     const int n_vocab = llama_vocab_n_tokens(vocab);
     const int n_batch = params.n_batch;
 
@@ -1596,6 +1654,9 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
                 return false;
             }
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+            if (gram && gram->failed) { return false; }
+#endif
             if (nextn && !nextn->decode(ctx, batch)) {
                 return false;
             }
@@ -1607,6 +1668,16 @@ static bool compute_imatrix(llama_context * ctx, const common_params & params, c
         }
 
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+        if (gram && ((i+1)%4 == 0 || i+1 == n_chunk)) {
+            try {
+                gram->flush(i+1);
+            } catch (const std::exception & e) {
+                LOG_ERR("gram: %s\n", e.what());
+                return false;
+            }
+        }
+#endif
         if (i == 0) {
             llama_synchronize(ctx);
             const auto t_end = std::chrono::high_resolution_clock::now();
@@ -2390,10 +2461,37 @@ int main(int argc, char ** argv) {
 
     common_init();
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+    const char * kind = nullptr;
+    const char * output = nullptr;
+    if (argc > 1 && !strcmp(argv[1], "--chiral-gram-only")) {
+        if (argc < 4) {
+            LOG_ERR("expected --chiral-gram-only MODE OUTPUT\n");
+            return 1;
+        }
+        kind = argv[2];
+        output = argv[3];
+        argv[3] = argv[0];
+        argv += 3;
+        argc -= 3;
+    }
+#endif
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_IMATRIX, print_usage)) {
         return 1;
     }
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+    if (kind) {
+        try {
+            gram = std::make_unique<chiral::collector>();
+            gram->init(params, kind, output);
+            params.n_batch = std::min(params.n_batch, params.n_ctx);
+        } catch (const std::exception & e) {
+            LOG_ERR("gram: %s\n", e.what());
+            return 1;
+        }
+    }
+#endif
     const bool use_draft = !params.speculative.draft.mparams.path.empty();
     if (use_draft) {
         params.load_mtp = true;
@@ -2574,6 +2672,9 @@ int main(int argc, char ** argv) {
     // pass the callback to the backend scheduler
     // it will be executed for each node during the graph computation
     params.cb_eval = probe_only ? nullptr : ik_collect_imatrix;
+#ifdef LLAMA_CHIRAL_OFFLINE
+    if (gram) { params.cb_eval = collect_gram; }
+#endif
     params.cb_eval_user_data = NULL;
     params.warmup = false;
 
@@ -2651,6 +2752,18 @@ int main(int argc, char ** argv) {
 
     if (!probe_only && !compute_imatrix(ctx, params, n_ctx, nextn.get())) { return 1; }
 
+#ifdef LLAMA_CHIRAL_OFFLINE
+    if (gram) {
+        try {
+            gram->save();
+            llama_backend_free();
+            return 0;
+        } catch (const std::exception & e) {
+            LOG_ERR("gram: %s\n", e.what());
+            return 1;
+        }
+    }
+#endif
     bool probe_ok = true;
     if (params.dkl_probe) {
         // after collection, a second context without the collection callback

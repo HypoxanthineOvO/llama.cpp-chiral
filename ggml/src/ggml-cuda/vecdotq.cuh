@@ -1,7 +1,10 @@
 #pragma once
 
+#include "chiral-35.cuh"
+#include "chiral-45.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
+#include "common-reduce.cuh"
 #include "quantize-unpack.cuh"
 
 #include <cstdint>
@@ -725,6 +728,48 @@ static __device__ __forceinline__ float vec_dot_q5_1_q8_1(
     }
 
     return vec_dot_q5_1_q8_1_impl<VDR_Q5_1_Q8_1_MMVQ>(vl, vh, u, bq5_1->dm, bq8_1->ds);
+}
+
+// Each group of eight lanes reads exactly seven words from two consecutive blocks.
+static __device__ __forceinline__ int2 chiral_35_unpack_pair(const block_chiral_35 * pair, int & scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    const int lane = threadIdx.x % 8;
+    const int b = lane / 4;
+    const int g = lane % 4;
+    const uint32_t word = lane < 7 ? reinterpret_cast<const uint32_t *>(pair)[lane] : 0;
+    const int byte = 14*b + 2 + 3*g;
+    const uint32_t header = ggml_cuda_shfl(word, 3*b, 8) >> (16*b);
+    const uint32_t lo = ggml_cuda_shfl(word, byte/4, 8);
+    const uint32_t hi = ggml_cuda_shfl(word, min(byte/4 + 1, 6), 8);
+    const uint32_t payload = __funnelshift_r(lo, hi, 8*(byte%4));
+    return chiral_35_decode(header, payload & 0xffffff, g, scale);
+#else
+    return chiral_35_unpack_aligned(pair[(threadIdx.x/4)%2], threadIdx.x%4, scale);
+#endif
+}
+
+#define VDR_CHIRAL_35_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float vec_dot_chiral_35_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int & kbx, const int & iqs) {
+    const block_chiral_35 & b = ((const block_chiral_35 *) vbq)[kbx];
+    int scale;
+    const int2 q = chiral_35_unpack_aligned(b, iqs / 2, scale);
+    int sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, iqs), 0);
+    sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, iqs + 1), sum);
+    return sum * (chiral_35_scale(scale) * __low2float(y->ds));
+}
+
+#define VDR_CHIRAL_45_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float vec_dot_chiral_45_q8_1(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int & kbx, const int & iqs) {
+    const block_chiral_45 & b = ((const block_chiral_45 *) vbq)[kbx];
+    int scale;
+    const int2 q = chiral_45_unpack_aligned(b, iqs / 2, scale);
+    int sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, iqs), 0);
+    sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, iqs + 1), sum);
+    return sum * (chiral_45_scale(scale) * __low2float(y->ds));
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1(

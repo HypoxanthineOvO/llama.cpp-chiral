@@ -2,6 +2,7 @@
 
 #include "llama-memory-hybrid.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <memory>
@@ -214,11 +215,63 @@ public:
     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
+
+    bool has_kpool_slots() const { return !sinfos_kpool.empty(); }
+
+    // Only small graphs keep their tables across evaluations.
+    struct kpool_upload {
+        static constexpr uint32_t max_tokens = 8;
+        ggml_backend_t backend = nullptr;
+        bool resident = false;
+        llama_seq_id seq = -1;
+        uint64_t revision = 0;
+        uint32_t count = 0;
+        uint32_t last_cells = 0;
+
+        uint32_t prefix(llama_seq_id s, uint64_t rev, uint32_t n) const {
+            return s >= 0 && s == seq && rev == revision && count <= n ? count : 0;
+        }
+
+        void write(ggml_tensor * cells, ggml_tensor * idxs, ggml_tensor * mask,
+                   uint32_t begin, uint32_t end, uint32_t n_cells) {
+            const uint32_t prev_cells = last_cells;
+            last_cells = n_cells;
+            if (begin == end && mask->ne[1] == 1) {
+                return;
+            }
+            ggml_backend_synchronize(backend);
+            if (begin < end) {
+                ggml_backend_tensor_set(cells, reps.data() + begin, begin*cells->nb[0], (end - begin)*cells->nb[0]);
+                ggml_backend_tensor_set(idxs, members.data() + begin*idxs->ne[0], begin*idxs->nb[1], (end - begin)*idxs->nb[1]);
+            }
+            if (!begin) {
+                ggml_backend_tensor_set(mask, visible.data(), 0, ggml_nbytes(mask));
+                return;
+            }
+            // A pool hidden from an earlier draft row can become visible even without a new pool.
+            const uint32_t kpool = idxs->ne[0];
+            for (uint32_t i = 0; i < mask->ne[1]; ++i) {
+                const uint32_t later = mask->ne[1] - i - 1;
+                const uint32_t from = (prev_cells - later)/kpool;
+                const uint32_t to   = (n_cells    - later)/kpool;
+                if (from < to) {
+                    const size_t offset = i*mask->ne[0] + from;
+                    std::fill_n(visible.data() + offset, to - from, ggml_fp16_t(0));
+                    ggml_backend_tensor_set(mask, visible.data() + offset, offset*mask->nb[0], (to - from)*mask->nb[0]);
+                }
+            }
+        }
+
+        std::vector<int32_t> reps;
+        std::vector<int32_t> members;
+        std::vector<ggml_fp16_t> visible;
+    };
+
     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, kpool_upload * upload = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

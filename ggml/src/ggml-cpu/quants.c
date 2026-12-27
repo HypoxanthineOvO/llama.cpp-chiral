@@ -521,6 +521,48 @@ void ggml_vec_dot_q8_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf;
 }
 
+void ggml_vec_dot_chiral_35_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_CHIRAL_35 == 0 && nrc == 1);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(nrc);
+    const block_chiral_35 * x = vx;
+    const block_q8_0 * y = vy;
+    float sum = 0;
+    for (int i = 0; i < n / QK_CHIRAL_35; ++i) {
+        float values[QK_CHIRAL_35];
+        dequantize_row_chiral_35(x + i, values, QK_CHIRAL_35);
+        float dot = 0;
+        for (int j = 0; j < QK_CHIRAL_35; ++j) {
+            dot += values[j] * y[i].qs[j];
+        }
+        sum += dot * GGML_FP16_TO_FP32(y[i].d);
+    }
+    *s = sum;
+}
+
+void ggml_vec_dot_chiral_45_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_CHIRAL_45 == 0 && nrc == 1);
+    UNUSED(bs);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(nrc);
+    const block_chiral_45 * x = vx;
+    const block_q8_0 * y = vy;
+    float sum = 0;
+    for (int i = 0; i < n / QK_CHIRAL_45; ++i) {
+        float values[QK_CHIRAL_45];
+        dequantize_row_chiral_45(x + i, values, QK_CHIRAL_45);
+        float dot = 0;
+        for (int j = 0; j < QK_CHIRAL_45; ++j) {
+            dot += values[j] * y[i].qs[j];
+        }
+        sum += dot * GGML_FP16_TO_FP32(y[i].d);
+    }
+    *s = sum;
+}
+
 // PTQ1_0 x Q8_0. The trits are stored base-3 interleaved rather than in element
 // order, so decode a block into element order first using the same traversal as
 // dequantize_row_ptq1_0, so the two stay in step. Four Q8_0 blocks

@@ -2499,6 +2499,704 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+// The high selector bit reflects both the index and the sign.
+static const int8_t chiral_35_levels[4][8] = {
+    { -31, -17, -10, -4, 1, 6, 12, 19 },
+    { -26, -15,  -9, -3, 2, 7, 13, 22 },
+    { -31, -18, -10, -3, 0, 6, 13, 23 },
+    { -26, -10,  -4, -1, 0, 2,  7, 16 },
+};
+
+static inline int chiral_35_level(int scale, int h, int k) {
+    const int row = (scale % 4 == 0 ? 2 : 0) + (h < 2 ? h : 3 - h);
+    return h < 2 ? chiral_35_levels[row][k] : -chiral_35_levels[row][7 - k];
+}
+
+static inline int chiral_mantissa(int code) {
+    return code < 8 ? code : 8 + (code & 7);
+}
+
+static inline int chiral_exponent(int code) {
+    return code < 8 ? -17 : (code >> 3) - 18;
+}
+
+static inline float chiral_scale(int code) {
+    return code == 0 || code >= 248 ? 0.0f : ldexpf(chiral_mantissa(code), chiral_exponent(code));
+}
+
+void dequantize_row_chiral_35(const block_chiral_35 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_CHIRAL_35 == 0);
+    for (int64_t i = 0; i < k / QK_CHIRAL_35; ++i) {
+        const int code = x[i].scale_e5m3;
+        const float d = chiral_scale(code);
+        for (int g = 0; g < 4; ++g) {
+            const int h = (x[i].sel >> (2*g)) & 3;
+            const uint8_t * q = x[i].qs + 3*g;
+            const int bits = q[0] | (q[1] << 8) | (q[2] << 16);
+            for (int j = 0; j < 8; ++j) {
+                *y++ = d == 0.0f ? 0.0f : d * chiral_35_level(code, h, (bits >> (3*j)) & 7);
+            }
+        }
+    }
+}
+
+static inline int chiral_45_level(int h, int k) {
+    static const int8_t levels[16] = { -52, -37, -29, -22, -17, -12, -7, -3, 1, 5, 10, 14, 19, 25, 32, 43 };
+    return h ? -levels[15 - k] : levels[k];
+}
+
+void dequantize_row_chiral_45(const block_chiral_45 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_CHIRAL_45 == 0);
+    for (int64_t i = 0; i < k / QK_CHIRAL_45; ++i) {
+        const float d = chiral_scale(x[i].scale_e5m3);
+        for (int j = 0; j < QK_CHIRAL_45; ++j) {
+            const int h = (x[i].sel >> (j/4)) & 1;
+            const int idx = (x[i].qs[j/2] >> (4*(j & 1))) & 15;
+            *y++ = d == 0.0f ? 0.0f : d * chiral_45_level(h, idx);
+        }
+    }
+}
+
+// Compare the peak to scaled E5M3 midpoints. Round ties to the even code.
+static int chiral_center(float peak, float half_range) {
+    int lo = 0, hi = 247;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        const float edge = half_range * (chiral_scale(mid) + chiral_scale(mid + 1));
+        if (peak > edge || (peak == edge && (mid & 1))) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Accumulate w*y*y - 2*w*x*y exactly so close scores and ties do not depend on rounding.
+// Each term fits in 58 significant bits. The lowest power is -314.
+enum { CHIRAL_BINS = 20 };
+
+typedef struct {
+    int64_t bin[CHIRAL_BINS];
+} chiral_score;
+
+static inline void chiral_add(chiral_score * s, int64_t value, int power) {
+    const int i = (power + 320) / 32;
+    const int shift = (power + 320) % 32;
+    const int sign = value < 0 ? -1 : 1;
+    const uint64_t mag = value < 0 ? -value : value;
+    const uint64_t low = mag << shift;
+    s->bin[i + 0] += sign * (int64_t) (uint32_t) low;
+    s->bin[i + 1] += sign * (int64_t) (low >> 32);
+    s->bin[i + 2] += sign * (int64_t) ((mag >> 32) >> (32 - shift));
+}
+
+static bool chiral_less(const chiral_score * a, const chiral_score * b) {
+    int64_t carry = 0;
+    for (int i = 0; i < CHIRAL_BINS; ++i) {
+        carry = (carry + a->bin[i] - b->bin[i]) >> 32;
+    }
+    return carry < 0;
+}
+
+static int chiral_significand(float x, int * power) {
+    uint32_t bits;
+    memcpy(&bits, &x, sizeof(bits));
+    const int e = (bits >> 23) & 255;
+    *power = e ? e - 150 : -149;
+    const int m = (bits & 0x7fffff) | (e ? 0x800000 : 0);
+    return bits >> 31 ? -m : m;
+}
+
+typedef struct {
+    float edge[2][16];
+    int level[2][16];
+} chiral_45_table;
+
+static void chiral_45_make_table(chiral_45_table * t, int code) {
+    const float d = chiral_scale(code);
+    for (int h = 0; h < 2; ++h) {
+        for (int k = 0; k < 16; ++k) {
+            const int level = chiral_45_level(h, k);
+            t->level[h][k] = chiral_mantissa(code)*level;
+            t->edge[h][k] = k == 15 ? INFINITY : 0.5f*d*(level + chiral_45_level(h, k + 1));
+        }
+    }
+}
+
+typedef struct {
+    uint64_t avx2, wide, fallback;
+} chiral_counts;
+
+// ggml-base does not inherit the CPU backend ISA flags.
+#if defined(__x86_64__) && defined(__SIZEOF_INT128__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#include "ggml-threading.h"
+
+#if defined(__AVX2__)
+#define CHIRAL_AVX2
+#define CHIRAL_HAS_AVX2 true
+#else
+#define CHIRAL_AVX2 __attribute__((target("avx2")))
+#define CHIRAL_HAS_AVX2 __builtin_cpu_supports("avx2")
+#endif
+
+typedef struct {
+    float edge[4][8];
+    int level[4][8];
+} chiral_35_table;
+
+static __thread chiral_counts chiral_stats[2];
+static chiral_35_table chiral_35_tables[248];
+static chiral_45_table chiral_45_tables[248];
+
+static void chiral_init_tables(void) {
+    static bool ready = false;
+    if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    ggml_critical_section_start();
+    if (!__atomic_load_n(&ready, __ATOMIC_RELAXED)) {
+        for (int c = 1; c < 248; ++c) {
+            chiral_45_make_table(&chiral_45_tables[c], c);
+            chiral_35_table * t = &chiral_35_tables[c];
+            const float d = chiral_scale(c);
+            for (int h = 0; h < 4; ++h) {
+                for (int k = 0; k < 8; ++k) {
+                    const int level = chiral_35_level(c, h, k);
+                    t->level[h][k] = chiral_mantissa(c)*level;
+                    if (k < 7) {
+                        t->edge[h][k] = 0.5f*d*(level + chiral_35_level(c, h, k + 1));
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    }
+    ggml_critical_section_end();
+}
+
+static int chiral_compact(float v, int * power, int * base, int * high) {
+    int m = chiral_significand(v, power);
+    if (m) {
+        const int shift = __builtin_ctz((unsigned) m);
+        m >>= shift;
+        *power += shift;
+        *base = MIN(*base, *power);
+        *high = MAX(*high, *power + 32 - __builtin_clz((unsigned) abs(m)));
+    }
+    return m;
+}
+
+CHIRAL_AVX2 static inline __attribute__((always_inline)) void chiral_35_search(
+        const float * x, block_chiral_35 * dst, int start, int end,
+        const int32_t * xx, const uint64_t * ww, int base, bool wide) {
+    __uint128_t best = 0;
+    for (int code = start; code <= end; ++code) {
+        const chiral_35_table * t = &chiral_35_tables[code];
+        const __m256i scale = _mm256_set1_epi32(1 << (chiral_exponent(code) - base));
+        __uint128_t total = 0;
+        block_chiral_35 block = {0};
+        block.scale_e5m3 = code;
+        for (int g = 0; g < 4; ++g) {
+            const __m256 v = _mm256_loadu_ps(x + 8*g);
+            const __m256i values = _mm256_loadu_si256((const __m256i *) (xx + 8*g));
+            __uint128_t group = 0;
+            int selector = 0;
+            __m256i indices = _mm256_setzero_si256();
+            for (int h = 0; h < 4; ++h) {
+                const __m256 edges = _mm256_loadu_ps(t->edge[h]);
+                const __m256 mid = _mm256_set1_ps(t->edge[h][3]);
+                __m256i k = _mm256_and_si256(_mm256_castps_si256(_mm256_cmp_ps(v, mid, _CMP_GT_OQ)), _mm256_set1_epi32(4));
+                const __m256 second = _mm256_permutevar8x32_ps(edges, _mm256_add_epi32(k, _mm256_set1_epi32(1)));
+                k = _mm256_add_epi32(k, _mm256_and_si256(_mm256_castps_si256(_mm256_cmp_ps(v, second, _CMP_GT_OQ)), _mm256_set1_epi32(2)));
+                const __m256 last = _mm256_permutevar8x32_ps(edges, k);
+                k = _mm256_sub_epi32(k, _mm256_castps_si256(_mm256_cmp_ps(v, last, _CMP_GT_OQ)));
+
+                const __m256i levels = _mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i *) t->level[h]), k);
+                const __m256i diff = _mm256_sub_epi32(values, _mm256_mullo_epi32(levels, scale));
+                const __m256i odd = _mm256_srli_epi64(diff, 32);
+                uint64_t a[4], b[4];
+                _mm256_storeu_si256((__m256i *) a, _mm256_mul_epi32(diff, diff));
+                _mm256_storeu_si256((__m256i *) b, _mm256_mul_epi32(odd, odd));
+                __uint128_t score = 0;
+                uint64_t narrow = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const int p = 8*g + 2*j;
+                    if (wide) {
+                        score += (__uint128_t) a[j]*ww[p] + (__uint128_t) b[j]*ww[p+1];
+                    } else if (ww) {
+                        narrow += a[j]*ww[p] + b[j]*ww[p+1];
+                    } else {
+                        narrow += a[j] + b[j];
+                    }
+                }
+                score += narrow;
+                if (h == 0 || score < group) {
+                    group = score;
+                    selector = h;
+                    indices = k;
+                }
+            }
+            total += group;
+            block.sel |= selector << (2*g);
+            uint32_t ids[8], bits = 0;
+            _mm256_storeu_si256((__m256i *) ids, indices);
+            for (int j = 0; j < 8; ++j) {
+                bits |= ids[j] << (3*j);
+            }
+            for (int j = 0; j < 3; ++j) {
+                block.qs[3*g + j] = bits >> (8*j);
+            }
+        }
+        if (code == start || total < best) {
+            best = total;
+            *dst = block;
+        }
+    }
+}
+
+CHIRAL_AVX2 static inline __attribute__((always_inline)) void chiral_45_search(
+        const float * x, block_chiral_45 * dst, int start, int end,
+        const int32_t * xx, const uint64_t * ww, int base, bool wide) {
+    __uint128_t best = 0;
+    for (int code = start; code <= end; ++code) {
+        const chiral_45_table * t = &chiral_45_tables[code];
+        const __m256i scale = _mm256_set1_epi32(1 << (chiral_exponent(code) - base));
+        __uint128_t total = 0;
+        block_chiral_45 block = {0};
+        block.scale_e5m3 = code;
+        for (int g = 0; g < 4; ++g) {
+            const __m256 v = _mm256_loadu_ps(x + 8*g);
+            const __m256i values = _mm256_loadu_si256((const __m256i *) (xx + 8*g));
+            __uint128_t group[2] = {0};
+            for (int h = 0; h < 2; ++h) {
+                const __m256 upper = _mm256_cmp_ps(v, _mm256_set1_ps(t->edge[h][7]), _CMP_GT_OQ);
+                const __m256 lo = _mm256_loadu_ps(t->edge[h]);
+                const __m256 hi = _mm256_loadu_ps(t->edge[h] + 8);
+                __m256i k = _mm256_and_si256(_mm256_castps_si256(upper), _mm256_set1_epi32(8));
+                for (int step = 4; step; step >>= 1) {
+                    const __m256i idx = _mm256_add_epi32(k, _mm256_set1_epi32(step - 1));
+                    const __m256 edge = _mm256_blendv_ps(_mm256_permutevar8x32_ps(lo, idx), _mm256_permutevar8x32_ps(hi, idx), upper);
+                    const __m256i gt = _mm256_castps_si256(_mm256_cmp_ps(v, edge, _CMP_GT_OQ));
+                    k = _mm256_add_epi32(k, _mm256_and_si256(gt, _mm256_set1_epi32(step)));
+                }
+                const __m256i l = _mm256_loadu_si256((const __m256i *) t->level[h]);
+                const __m256i u = _mm256_loadu_si256((const __m256i *) (t->level[h] + 8));
+                const __m256i levels = _mm256_blendv_epi8(_mm256_permutevar8x32_epi32(l, k), _mm256_permutevar8x32_epi32(u, k), _mm256_castps_si256(upper));
+                const __m256i diff = _mm256_sub_epi32(values, _mm256_mullo_epi32(levels, scale));
+                const __m256i odd = _mm256_srli_epi64(diff, 32);
+                uint64_t a[4], b[4];
+                _mm256_storeu_si256((__m256i *) a, _mm256_mul_epi32(diff, diff));
+                _mm256_storeu_si256((__m256i *) b, _mm256_mul_epi32(odd, odd));
+                uint32_t ids[8];
+                _mm256_storeu_si256((__m256i *) ids, k);
+                // Each half has its own mirror bit.
+                for (int r = 0; r < 2; ++r) {
+                    __uint128_t score = 0;
+                    uint64_t narrow = 0;
+                    for (int j = 2*r; j < 2*r + 2; ++j) {
+                        const int p = 8*g + 2*j;
+                        if (wide) {
+                            score += (__uint128_t) a[j]*ww[p] + (__uint128_t) b[j]*ww[p+1];
+                        } else if (ww) {
+                            narrow += a[j]*ww[p] + b[j]*ww[p+1];
+                        } else {
+                            narrow += a[j] + b[j];
+                        }
+                    }
+                    score += narrow;
+                    if (h == 0 || score < group[r]) {
+                        group[r] = score;
+                        block.sel |= h << (2*g + r);
+                        for (int j = 2*r; j < 2*r + 2; ++j) {
+                            block.qs[4*g + j] = ids[2*j] | (ids[2*j + 1] << 4);
+                        }
+                    }
+                }
+            }
+            total += group[0] + group[1];
+        }
+        if (code == start || total < best) {
+            best = total;
+            *dst = block;
+        }
+    }
+}
+
+CHIRAL_AVX2 static bool chiral_try_avx2(bool is45, const float * x, void * dst, const float * weights, int start, int end) {
+    // Use one binary exponent for all X and candidate Y, and one for W.
+    // Adding sum(W*X*X) to the reference score does not change the ordering.
+    int base = chiral_exponent(start);
+    int high = chiral_exponent(end) + (is45 ? 10 : 9); // 15*52 or 15*31
+    int wbase = 256, whigh = -256;
+    int xe[32], we[32];
+    int32_t xx[32];
+    uint64_t ww[32];
+    for (int j = 0; j < 32; ++j) {
+        xx[j] = chiral_compact(x[j], &xe[j], &base, &high);
+        ww[j] = chiral_compact(weights ? weights[j] : 1.0f, &we[j], &wbase, &whigh);
+    }
+    // Allow one extra bit for subtraction and five for the sum of 32 squares.
+    const int dbits = high - base + 1;
+    const int wbits = whigh - wbase;
+    const int bits = 2*dbits + wbits + 5;
+    if (dbits > 31 || wbits > 64 || bits > 128) {
+        ++chiral_stats[is45].fallback;
+        return false;
+    }
+    for (int j = 0; j < 32; ++j) {
+        if (xx[j]) {
+            xx[j] *= 1 << (xe[j] - base);
+        }
+        if (ww[j]) {
+            ww[j] <<= we[j] - wbase;
+        }
+    }
+    ++chiral_stats[is45].avx2;
+    chiral_stats[is45].wide += bits > 64;
+    if (is45) {
+        if (bits > 64) {
+            chiral_45_search(x, dst, start, end, xx, ww, base, true);
+        } else {
+            chiral_45_search(x, dst, start, end, xx, weights ? ww : NULL, base, false);
+        }
+    } else if (bits > 64) {
+        chiral_35_search(x, dst, start, end, xx, ww, base, true);
+    } else if (weights) {
+        chiral_35_search(x, dst, start, end, xx, ww, base, false);
+    } else {
+        chiral_35_search(x, dst, start, end, xx, NULL, base, false);
+    }
+    return true;
+}
+#endif
+
+void ggml_chiral_stats(enum ggml_type type, uint64_t * avx2, uint64_t * wide, uint64_t * fallback) {
+#ifdef CHIRAL_AVX2
+    const chiral_counts counts = chiral_stats[type == GGML_TYPE_CHIRAL_45];
+#else
+    GGML_UNUSED(type);
+    const chiral_counts counts = {0};
+#endif
+    *avx2 = counts.avx2;
+    *wide = counts.wide;
+    *fallback = counts.fallback;
+}
+
+// Compare FP32 magnitudes as integers so DAZ cannot hide a subnormal block.
+static bool chiral_block_peak(const float * x, int n, float * peak) {
+    uint32_t mag = 0;
+    for (int j = 0; j < n; ++j) {
+        uint32_t bits;
+        memcpy(&bits, x + j, sizeof(bits));
+        mag = MAX(mag, (bits & 0x7fffffffu));
+    }
+    memcpy(peak, &mag, sizeof(mag));
+    return mag != 0 && mag < 0x7f800000u;
+}
+
+static void quantize_block_chiral_35(const float * x, block_chiral_35 * dst, const float * weights, bool fast) {
+    float peak;
+    if (!chiral_block_peak(x, QK_CHIRAL_35, &peak)) {
+        memset(dst, 0, sizeof(*dst));
+        return;
+    }
+
+    const int center = MIN(247, MAX(1, chiral_center(peak, 15.5f)));
+    const int start = MAX(1, center - 12);
+    const int end = MIN(247, center + 4);
+#ifdef CHIRAL_AVX2
+    if (fast && chiral_try_avx2(false, x, dst, weights, start, end)) {
+        return;
+    }
+#else
+    GGML_UNUSED(fast);
+#endif
+
+    int wm[QK_CHIRAL_35], we[QK_CHIRAL_35], xe[QK_CHIRAL_35];
+    int64_t wx[QK_CHIRAL_35];
+    for (int j = 0; j < QK_CHIRAL_35; ++j) {
+        wm[j] = chiral_significand(weights ? weights[j] : 1.0f, &we[j]);
+        wx[j] = (int64_t) wm[j] * chiral_significand(x[j], &xe[j]);
+    }
+
+    chiral_score best = {0};
+    for (int code = start; code <= end; ++code) {
+        const int dm = chiral_mantissa(code);
+        const int de = chiral_exponent(code);
+        const float d = chiral_scale(code);
+        float edges[4][7];
+        for (int h = 0; h < 4; ++h) {
+            for (int j = 0; j < 7; ++j) {
+                edges[h][j] = 0.5f*d*(chiral_35_level(code, h, j) + chiral_35_level(code, h, j + 1));
+            }
+        }
+        chiral_score total = {0};
+        block_chiral_35 block = {0};
+        block.scale_e5m3 = code;
+        for (int g = 0; g < 4; ++g) {
+            chiral_score group = {0};
+            int selector = 0;
+            uint32_t indices = 0;
+            for (int h = 0; h < 4; ++h) {
+                chiral_score score = {0};
+                uint32_t bits = 0;
+                for (int j = 0; j < 8; ++j) {
+                    const int p = g*8 + j;
+                    int lo = 0, hi = 7;
+                    while (lo < hi) {
+                        const int mid = (lo + hi) / 2;
+                        if (x[p] > edges[h][mid]) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    bits |= (uint32_t) lo << (3*j);
+                    const int y = dm * chiral_35_level(code, h, lo);
+                    chiral_add(&score, (int64_t) wm[p]*y*y, we[p] + 2*de);
+                    chiral_add(&score, -wx[p]*y, we[p] + xe[p] + de + 1);
+                }
+                if (h == 0 || chiral_less(&score, &group)) {
+                    group = score;
+                    selector = h;
+                    indices = bits;
+                }
+            }
+            for (int j = 0; j < CHIRAL_BINS; ++j) {
+                total.bin[j] += group.bin[j];
+            }
+            block.sel |= selector << (2*g);
+            for (int j = 0; j < 3; ++j) {
+                block.qs[3*g + j] = indices >> (8*j);
+            }
+        }
+        if (code == start || chiral_less(&total, &best)) {
+            best = total;
+            *dst = block;
+        }
+    }
+}
+
+static void quantize_block_chiral_45(const float * x, block_chiral_45 * dst, const float * weights, bool fast) {
+    float peak;
+    if (!chiral_block_peak(x, QK_CHIRAL_45, &peak)) {
+        memset(dst, 0, sizeof(*dst));
+        return;
+    }
+
+    const int center = MIN(247, MAX(1, chiral_center(peak, 26.0f)));
+    const int start = MAX(1, center - 12);
+    const int end = MIN(247, center + 4);
+#ifdef CHIRAL_AVX2
+    if (fast && chiral_try_avx2(true, x, dst, weights, start, end)) {
+        return;
+    }
+#else
+    GGML_UNUSED(fast);
+#endif
+
+    int wm[QK_CHIRAL_45], we[QK_CHIRAL_45], xe[QK_CHIRAL_45];
+    int64_t wx[QK_CHIRAL_45];
+    for (int j = 0; j < QK_CHIRAL_45; ++j) {
+        wm[j] = chiral_significand(weights ? weights[j] : 1.0f, &we[j]);
+        wx[j] = (int64_t) wm[j] * chiral_significand(x[j], &xe[j]);
+    }
+
+    chiral_score best = {0};
+    for (int code = start; code <= end; ++code) {
+        chiral_45_table t;
+        chiral_45_make_table(&t, code);
+        const int de = chiral_exponent(code);
+        chiral_score total = {0};
+        block_chiral_45 block = {0};
+        block.scale_e5m3 = code;
+        for (int g = 0; g < 8; ++g) {
+            chiral_score group = {0};
+            int selector = 0;
+            uint32_t indices = 0;
+            for (int h = 0; h < 2; ++h) {
+                chiral_score score = {0};
+                uint32_t bits = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const int p = g*4 + j;
+                    int lo = 0, hi = 15;
+                    while (lo < hi) {
+                        const int mid = (lo + hi) / 2;
+                        if (x[p] > t.edge[h][mid]) {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    bits |= (uint32_t) lo << (4*j);
+                    const int y = t.level[h][lo];
+                    chiral_add(&score, (int64_t) wm[p]*y*y, we[p] + 2*de);
+                    chiral_add(&score, -wx[p]*y, we[p] + xe[p] + de + 1);
+                }
+                if (h == 0 || chiral_less(&score, &group)) {
+                    group = score;
+                    selector = h;
+                    indices = bits;
+                }
+            }
+            for (int j = 0; j < CHIRAL_BINS; ++j) {
+                total.bin[j] += group.bin[j];
+            }
+            block.sel |= selector << g;
+            for (int j = 0; j < 2; ++j) {
+                block.qs[2*g + j] = indices >> (8*j);
+            }
+        }
+        if (code == start || chiral_less(&total, &best)) {
+            best = total;
+            *dst = block;
+        }
+    }
+}
+
+static_assert(QK_CHIRAL_35 == QK_CHIRAL_45, "shared Chiral weight window requires equal block sizes");
+
+static inline void * quantize_chiral_block(bool is45, const float * x, void * out, const float * weights, bool fast) {
+    if (is45) {
+        quantize_block_chiral_45(x, out, weights, fast);
+        return (block_chiral_45 *) out + 1;
+    } else {
+        quantize_block_chiral_35(x, out, weights, fast);
+        return (block_chiral_35 *) out + 1;
+    }
+}
+
+static void quantize_row_chiral_impl(bool is45, const float * x, void * out, int64_t n, const float * imatrix, bool fast) {
+    if (!imatrix) {
+        for (int64_t j = 0; j < n; j += QK_CHIRAL_35) {
+            out = quantize_chiral_block(is45, x + j, out, NULL, fast);
+        }
+        return;
+    }
+
+    while (n > 0) {
+        const int len = MIN(n, QK_K);
+        double means[QK_K / QK_CHIRAL_35];
+        double sum2 = 0, sum = 0;
+        int count = 0;
+        bool valid = true;
+        for (int i = 0; i < len; i += QK_CHIRAL_35) {
+            double block_sum = 0, block_sum2 = 0;
+            int positive = 0;
+            bool ok = true;
+            for (int j = i; j < i + QK_CHIRAL_35; ++j) {
+                block_sum2 += (double) x[j] * (double) x[j];
+                // DAZ can make a negative subnormal compare equal to zero.
+                uint32_t u;
+                memcpy(&u, imatrix + j, sizeof(u));
+                if (!isfinite(imatrix[j]) || ((u & 0x7fffffffu) != 0 && (u >> 31) != 0)) {
+                    ok = false;
+                } else if (imatrix[j] > 0) {
+                    block_sum += (double) imatrix[j];
+                    ++positive;
+                }
+            }
+            if (isfinite(block_sum2)) {
+                sum2 += block_sum2;
+            }
+            means[i / QK_CHIRAL_35] = ok && positive && isfinite(block_sum2) ? block_sum / positive : 0;
+            valid &= ok;
+            sum += block_sum;
+            count += positive;
+        }
+
+        const double sigma2 = 2.0 * sum2 / len;
+        const double mean = valid && count ? sum / count : 0;
+        for (int i = 0; i < len; i += QK_CHIRAL_35) {
+            const double block_mean = means[i / QK_CHIRAL_35];
+            if (block_mean == 0 || sigma2 == 0) {
+                out = quantize_chiral_block(is45, x + i, out, NULL, fast);
+                continue;
+            }
+            const double floor_w = 0.05 * (valid ? mean : block_mean);
+            double w[QK_CHIRAL_35], peak = 0;
+            for (int j = 0; j < QK_CHIRAL_35; ++j) {
+                const double v = x[i + j];
+                w[j] = ((double) imatrix[i + j] + floor_w) * sqrt(sigma2 + v*v);
+                peak = MAX(peak, w[j]);
+            }
+            // The floor and sigma2 bound the ratio by (1 + 20*len)*sqrt(1 + len/2).
+            float eff_w[QK_CHIRAL_35];
+            for (int j = 0; j < QK_CHIRAL_35; ++j) {
+                eff_w[j] = (float) (w[j] / peak);
+            }
+            out = quantize_chiral_block(is45, x + i, out, eff_w, fast);
+        }
+        x += len;
+        imatrix += len;
+        n -= len;
+    }
+}
+
+size_t quantize_chiral_35(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    assert(n_per_row % QK_CHIRAL_35 == 0);
+    bool fast = false;
+#ifdef CHIRAL_AVX2
+    fast = CHIRAL_HAS_AVX2;
+    if (fast) {
+        chiral_init_tables();
+    }
+#endif
+    block_chiral_35 * out = dst;
+    for (int64_t i = 0; i < nrows; ++i) {
+        quantize_row_chiral_impl(false, src, out, n_per_row, imatrix, fast);
+        out += n_per_row / QK_CHIRAL_35;
+        src += n_per_row;
+    }
+    return nrows * ggml_row_size(GGML_TYPE_CHIRAL_35, n_per_row);
+}
+
+void quantize_row_chiral_35_weighted_ref(const float * x, block_chiral_35 * y, int64_t k, const float * weights) {
+    assert(k % QK_CHIRAL_35 == 0);
+    quantize_row_chiral_impl(false, x, y, k, weights, false);
+}
+
+void quantize_row_chiral_35_ref(const float * GGML_RESTRICT x, block_chiral_35 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_chiral_35_weighted_ref(x, y, k, NULL);
+}
+
+void quantize_row_chiral_35(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_chiral_35(x, y, 1, k, NULL);
+}
+
+size_t quantize_chiral_45(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    assert(n_per_row % QK_CHIRAL_45 == 0);
+    bool fast = false;
+#ifdef CHIRAL_AVX2
+    fast = CHIRAL_HAS_AVX2;
+    if (fast) {
+        chiral_init_tables();
+    }
+#endif
+    block_chiral_45 * out = dst;
+    for (int64_t i = 0; i < nrows; ++i) {
+        quantize_row_chiral_impl(true, src, out, n_per_row, imatrix, fast);
+        out += n_per_row / QK_CHIRAL_45;
+        src += n_per_row;
+    }
+    return nrows * ggml_row_size(GGML_TYPE_CHIRAL_45, n_per_row);
+}
+
+void quantize_row_chiral_45_weighted_ref(const float * x, block_chiral_45 * y, int64_t k, const float * weights) {
+    assert(k % QK_CHIRAL_45 == 0);
+    quantize_row_chiral_impl(true, x, y, k, weights, false);
+}
+
+void quantize_row_chiral_45_ref(const float * GGML_RESTRICT x, block_chiral_45 * GGML_RESTRICT y, int64_t k) {
+    quantize_row_chiral_45_weighted_ref(x, y, k, NULL);
+}
+
+void quantize_row_chiral_45(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_chiral_45(x, y, 1, k, NULL);
+}
+
 // ====================== Ternary, group 128 (de)-quantization
 // qs is 24 bytes, which the TQ1_0 32-then-16 byte staging cannot cover, so the
 // stages are 32/16/8. With a 48-byte qs this is the same as TQ1_0.
@@ -5807,6 +6505,24 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_TQ2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
+            } break;
+        case GGML_TYPE_CHIRAL_35:
+            {
+                const block_chiral_35 * q = data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (q[i].scale_e5m3 >= 248) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_CHIRAL_45:
+            {
+                const block_chiral_45 * q = data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (q[i].scale_e5m3 >= 248) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_PTQ1_0:
             {

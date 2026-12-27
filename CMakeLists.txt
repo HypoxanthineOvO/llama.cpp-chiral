@@ -252,6 +252,7 @@ if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_EXAMPLES)
     add_subdirectory(pocs)
 endif()
 
+option(LLAMA_CHIRAL_OFFLINE "Build CPU offline Chiral refinement tools" OFF)
 if (LLAMA_BUILD_COMMON AND LLAMA_BUILD_TOOLS)
     add_subdirectory(tools)
 endif()
