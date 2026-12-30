@@ -8,6 +8,7 @@
 [![Upstream Base](https://img.shields.io/badge/llama.cpp-b13710-0D9488.svg)](docs/llama-cpp-upstream.md)
 [![Formats](https://img.shields.io/badge/Formats-Chiral--3.5%20%7C%20Chiral--4.5%20%7C%20Chiral--KV--3.5-E11D48.svg)](#formats--system-optimizations)
 [![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Ada%20%7C%20Blackwell-475569.svg)](#quick-start)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.42837-B31B1B.svg)](https://arxiv.org/abs/2612.42837)
 
 **English** · [简体中文](README_ZH.md) · [Quick Start](#quick-start) · [Single-GPU Presets](#recommended-single-gpu-presets) · [System Design](#formats--system-optimizations) · [Benchmarks](#benchmarks) · [Citation](#citation)
 
@@ -241,17 +242,23 @@ GGML_CUDA_CHIRAL_REQUIRE_FUSION=1 ./build/bin/test-chiral-cuda
 
 ---
 
-## Upstream `llama.cpp`, License & Citation
+## Upstream `llama.cpp` & License
 
 - Built on upstream [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (`b13710`, `5090ef2`). Original upstream README and third-party acknowledgements are preserved in [docs/llama-cpp-upstream.md](docs/llama-cpp-upstream.md).
 - Licensed under the [MIT License](LICENSE).
 
+## Citation
+
 ```bibtex
 @article{he2026chiral,
-  title   = {Chiral: A 3.5-Bit Mirrored-Coset Format and Microarchitecture for Low-Bit LLM Inference},
-  author  = {He, Yunxiang and Chen, Quanyu and Lou, Xin},
-  journal = {arXiv preprint arXiv:XXXX.XXXXX},
-  year    = {2026},
-  note    = {Equal contribution: Yunxiang He and Quanyu Chen; corresponding author: Xin Lou (ShanghaiTech University)}
+  title         = {Chiral: A 3.5-Bit Mirrored-Coset Format and Microarchitecture for Low-Bit LLM Inference},
+  author        = {He, Yunxiang and Chen, Quanyu and Lou, Xin},
+  journal       = {arXiv preprint arXiv:2612.42837},
+  year          = {2026},
+  eprint        = {2612.42837},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AR},
+  url           = {https://arxiv.org/abs/2612.42837},
+  note          = {Equal contribution: Yunxiang He and Quanyu Chen; corresponding author: Xin Lou (ShanghaiTech University)}
 }
 ```

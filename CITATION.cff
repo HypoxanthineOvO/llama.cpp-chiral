@@ -1,0 +1,46 @@
+cff-version: 1.2.0
+title: "Chiral for llama.cpp: Consumer-GPU Inference Engine for Chiral"
+message: "If you use llama.cpp-chiral in your research or projects, please cite the Chiral paper below."
+type: software
+authors:
+  - given-names: Yunxiang
+    family-names: He
+    affiliation: ShanghaiTech University
+  - given-names: Quanyu
+    family-names: Chen
+    affiliation: ShanghaiTech University
+  - given-names: Xin
+    family-names: Lou
+    affiliation: ShanghaiTech University
+repository-code: "https://github.com/HypoxanthineOvO/llama.cpp-chiral"
+url: "https://arxiv.org/abs/2612.42837"
+license: MIT
+version: "1.0.0"
+date-released: 2026-12-30
+keywords:
+  - llm-quantization
+  - quantization
+  - llama-cpp
+  - cuda
+  - chiral
+preferred-citation:
+  type: article
+  title: "Chiral: A 3.5-Bit Mirrored-Coset Format and Microarchitecture for Low-Bit LLM Inference"
+  authors:
+    - given-names: Yunxiang
+      family-names: He
+      affiliation: ShanghaiTech University
+    - given-names: Quanyu
+      family-names: Chen
+      affiliation: ShanghaiTech University
+    - given-names: Xin
+      family-names: Lou
+      affiliation: ShanghaiTech University
+  year: 2026
+  month: 12
+  journal: "arXiv preprint arXiv:2612.42837"
+  url: "https://arxiv.org/abs/2612.42837"
+  identifiers:
+    - type: other
+      value: "arXiv:2612.42837"
+      description: "The arXiv preprint of the paper"

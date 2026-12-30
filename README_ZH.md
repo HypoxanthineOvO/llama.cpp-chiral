@@ -8,6 +8,7 @@
 [![Upstream Base](https://img.shields.io/badge/llama.cpp-b13710-0D9488.svg)](docs/llama-cpp-upstream.md)
 [![Formats](https://img.shields.io/badge/Formats-Chiral--3.5%20%7C%20Chiral--4.5%20%7C%20Chiral--KV--3.5-E11D48.svg)](#格式与系统优化)
 [![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Ada%20%7C%20Blackwell-475569.svg)](#快速上手)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.42837-B31B1B.svg)](https://arxiv.org/abs/2612.42837)
 
 [English](README.md) · **简体中文** · [快速上手](#快速上手) · [单卡推荐配置](#单卡推荐配置) · [系统优化](#格式与系统优化) · [实测基准](#实测基准) · [引用](#引用)
 
@@ -241,17 +242,23 @@ GGML_CUDA_CHIRAL_REQUIRE_FUSION=1 ./build/bin/test-chiral-cuda
 
 ---
 
-## 上游、许可证与引用
+## 上游与许可证
 
 - 基于上游 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)（`b13710`，`5090ef2`），原版说明与第三方致谢完整保留于 [docs/llama-cpp-upstream.md](docs/llama-cpp-upstream.md)。
 - 采用 [MIT License](LICENSE)。
 
+## 引用
+
 ```bibtex
 @article{he2026chiral,
-  title   = {Chiral: A 3.5-Bit Mirrored-Coset Format and Microarchitecture for Low-Bit LLM Inference},
-  author  = {He, Yunxiang and Chen, Quanyu and Lou, Xin},
-  journal = {arXiv preprint arXiv:XXXX.XXXXX},
-  year    = {2026},
-  note    = {Equal contribution: Yunxiang He and Quanyu Chen; corresponding author: Xin Lou (ShanghaiTech University)}
+  title         = {Chiral: A 3.5-Bit Mirrored-Coset Format and Microarchitecture for Low-Bit LLM Inference},
+  author        = {He, Yunxiang and Chen, Quanyu and Lou, Xin},
+  journal       = {arXiv preprint arXiv:2612.42837},
+  year          = {2026},
+  eprint        = {2612.42837},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AR},
+  url           = {https://arxiv.org/abs/2612.42837},
+  note          = {Equal contribution: Yunxiang He and Quanyu Chen; corresponding author: Xin Lou (ShanghaiTech University)}
 }
 ```
