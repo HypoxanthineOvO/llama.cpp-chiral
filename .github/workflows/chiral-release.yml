@@ -49,6 +49,7 @@ jobs:
           bash tools/chiral/package-release.sh \
             --mode cuda \
             --cuda-arch "${CUDA_ARCH}" \
+            --cuda-tag "cu12" \
             --version "${VERSION}" \
             --build-dir build-cuda \
             --out-dir dist-cuda
@@ -56,7 +57,7 @@ jobs:
       - name: Upload CUDA tarball
         uses: actions/upload-artifact@v4
         with:
-          name: chiral-linux-x86_64-cuda
+          name: chiral-linux-x86_64-cuda-cu12
           path: dist-cuda/*.tar.gz
           if-no-files-found: error
 
@@ -112,6 +113,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ### Runtime Requirements
+
+            All `llama.cpp` and `ggml` shared libraries are bundled with `$ORIGIN` RPATH (no `LD_LIBRARY_PATH` required for them).
+
+            - **Linux `x86_64` CUDA (`-cuda-cu12`):** Proprietary NVIDIA runtime libraries are **not** bundled. Requires an NVIDIA GPU driver (`libcuda.so.1`) plus the matching **CUDA 12 user-space runtime** (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` — e.g. from CUDA Toolkit 12.x, system packages, or `pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12`). See `BUILD_INFO.txt` inside the tarball for exact architectures and SONAMEs.
+            - **Linux `x86_64` CPU (`-cpu`):** No GPU runtime required.
+            - **Self-contained local CUDA bundle:** Run `tools/chiral/package-release.sh --mode cuda --bundle-cuda-runtime` locally if you explicitly want NVIDIA redistributable runtime libraries copied into the tarball.
           files: |
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt

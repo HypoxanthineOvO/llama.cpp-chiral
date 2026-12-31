@@ -48,10 +48,12 @@
 
 ### 1. 预编译发布包或从源码编译（CUDA）
 
-[GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases) 提供 Linux `x86_64` CUDA 与 CPU 预编译压缩包（附 `SHA256SUMS.txt`），内置所需 `libggml*.so*` 与 `libllama*.so*` 并写入 `$ORIGIN` RPATH，解压到任意目录后无需设置 `LD_LIBRARY_PATH` 即可直接运行。如需本地打包同款发布包：
+[GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases) 提供 Linux `x86_64` CUDA（`-cuda-cu12`）与 CPU（`-cpu`）预编译压缩包（附 `BUILD_INFO.txt` 与 `SHA256SUMS.txt`），内置全部 `llama.cpp` 与 `ggml` 动态库并写入 `$ORIGIN` RPATH（无需为这些库设置 `LD_LIBRARY_PATH`）。默认 CUDA 压缩包**不打包** NVIDIA 专有运行时库，运行前需主机已安装 NVIDIA 显卡驱动（`libcuda.so.1`）以及匹配的 **CUDA 12 用户态运行时**（`libcudart.so.12`、`libcublas.so.12`、`libcublasLt.so.12`，可通过 CUDA Toolkit 12.x、系统包或 `pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` 提供）。如需本地打包（或加 `--bundle-cuda-runtime` 生成包含 NVIDIA 可再分发运行时库的离线包）：
 
 ```bash
 bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120"
+# 可选离线 CUDA 包（额外打包约 450-600 MB NVIDIA 专有运行时库）：
+bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120" --bundle-cuda-runtime
 # 或纯 CPU：
 bash tools/chiral/package-release.sh --mode cpu
 ```

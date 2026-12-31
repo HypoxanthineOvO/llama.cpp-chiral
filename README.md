@@ -48,10 +48,12 @@ For `Qwen4-35B-A3B` with CPU-mmap lazy `engram-Q8_0.gguf`:
 
 ### 1. Prebuilt Releases or Build from Source (CUDA)
 
-Prebuilt Linux `x86_64` CUDA and CPU release tarballs (with `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases). They bundle the required `libggml*.so*` and `libllama*.so*` libraries with `$ORIGIN` RPATH, so extracted binaries run directly without setting `LD_LIBRARY_PATH`. To build the same release tarball locally, run:
+Prebuilt Linux `x86_64` CUDA (`-cuda-cu12`) and CPU (`-cpu`) release tarballs (with `BUILD_INFO.txt` and `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases). They bundle all `llama.cpp` and `ggml` shared libraries with `$ORIGIN` RPATH (no `LD_LIBRARY_PATH` needed for those libraries). The default CUDA tarball does **not** bundle proprietary NVIDIA runtime libraries — it requires an NVIDIA GPU driver (`libcuda.so.1`) plus the matching **CUDA 12 user-space runtime** (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`, e.g. from CUDA Toolkit 12.x, system packages, or `pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12`). To build a release tarball locally (or add `--bundle-cuda-runtime` for an opt-in offline bundle that copies NVIDIA redistributable runtime libraries), run:
 
 ```bash
 bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120"
+# opt-in offline CUDA bundle (~450-600 MB extra proprietary NVIDIA runtime libs):
+bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120" --bundle-cuda-runtime
 # or CPU-only:
 bash tools/chiral/package-release.sh --mode cpu
 ```
