@@ -33,11 +33,9 @@ static __device__ __forceinline__ int2 chiral_45_unpack_aligned(const block_chir
     const uint32_t hdr = *reinterpret_cast<const uint16_t *>(&b);
     const uint16_t * q = reinterpret_cast<const uint16_t *>(b.qs + 4*r);
     scale = hdr & 255;
-    if (scale == 0 || scale >= 248) {
-        return make_int2(0, 0);
-    }
     const int sel = hdr >> (8 + 2*r);
-    return make_int2(chiral_45_decode(q[0], sel & 1), chiral_45_decode(q[1], (sel >> 1) & 1));
+    const uint32_t mask = 0u - uint32_t(scale != 0 && scale < 248);
+    return make_int2(chiral_45_decode(q[0], sel & 1) & mask, chiral_45_decode(q[1], (sel >> 1) & 1) & mask);
 }
 
 // Read one group, including at odd view offsets.
