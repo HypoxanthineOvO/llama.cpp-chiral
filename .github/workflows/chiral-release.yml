@@ -21,26 +21,26 @@ permissions:
 
 jobs:
   build-linux-cuda:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.2-devel-ubuntu24.04
     timeout-minutes: 90
     steps:
+      - name: Install git and build dependencies
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git build-essential cmake ninja-build pkg-config libssl-dev ccache binutils
+
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev ccache
-
-      - name: Install CUDA Toolkit 12.8
-        uses: Jimver/cuda-toolkit@v0.2.26
-        with:
-          cuda: "12.8.0"
-          method: "network"
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "cudart_dev", "cccl"]'
+      - name: Configure git safe.directory
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Build and package CUDA release
+        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CUDA_ARCH: ${{ inputs.cuda_architectures }}
