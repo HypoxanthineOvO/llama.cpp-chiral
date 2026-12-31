@@ -577,6 +577,12 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             return GGML_TYPE_Q6_K;
         }
         if (category == TENSOR_CATEGORY_ATTENTION_QKV) {
+            if (is_chiral_45_m && qs.model.hparams.n_expert <= 1) {
+                int i_layer = 0, n_layer = 0;
+                if (try_parse_chiral_layer(name, i_layer, n_layer) && use_more_bits(i_layer, n_layer)) {
+                    return GGML_TYPE_Q6_K;
+                }
+            }
             return GGML_TYPE_Q4_K;
         }
         if (category == TENSOR_CATEGORY_ATTENTION_GATE) {
@@ -635,9 +641,7 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
             const bool has_layer = try_parse_chiral_layer(name, i_layer, n_layer);
             if (is_chiral_45_m && has_layer && use_more_bits(i_layer, n_layer) && (
                 category == TENSOR_CATEGORY_FFN_DOWN ||
-                category == TENSOR_CATEGORY_ATTENTION_V ||
-                category == TENSOR_CATEGORY_ATTENTION_OUTPUT ||
-                name.find(".ssm_out.weight") != std::string::npos)) {
+                category == TENSOR_CATEGORY_ATTENTION_V)) {
                 return GGML_TYPE_Q6_K;
             }
             if (category == TENSOR_CATEGORY_ATTENTION_V) {

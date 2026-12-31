@@ -310,6 +310,11 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
         return false;
     }
 
+    // Unfused MMQ is faster for dense Chiral weights: fused gate+up disables stream-k and adds row branching in the rolled tile loader.
+    if (!is_id && (x_up->type == GGML_TYPE_CHIRAL_35 || x_up->type == GGML_TYPE_CHIRAL_45)) {
+        return false;
+    }
+
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
     return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
 }

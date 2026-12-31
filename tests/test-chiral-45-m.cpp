@@ -319,7 +319,7 @@ static void test_dense_qwen35_hybrid() {
             std::reverse(out_rev.begin(), out_rev.end());
             check(out == out_rev, "qwen35 type assignment must be invariant to tensor ordering");
 
-            std::vector<int> promoted_down, promoted_v, promoted_o, promoted_ssm_out;
+            std::vector<int> promoted_down, promoted_v, promoted_qkv;
             for (size_t idx = 0; idx < tensors.size(); ++idx) {
                 const std::string tname = ggml_get_name(tensors[idx]);
                 const ggml_type got = out[idx];
@@ -331,8 +331,12 @@ static void test_dense_qwen35_hybrid() {
                            tname.find(".ssm_beta_alpha.weight") != std::string::npos ||
                            tname.find(".ssm_ba.weight") != std::string::npos) {
                     check(got == GGML_TYPE_Q8_0, "qwen35 " + tname + " should be Q8_0");
-                } else if (tname.find(".attn_qkv.weight") != std::string::npos ||
-                           tname.find(".attn_gate.weight") != std::string::npos) {
+                } else if (match_blk_suffix(tname, "attn_qkv.weight", il)) {
+                    const bool hi = ft == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M && expected_use_more_bits(il, n_layer);
+                    const ggml_type exp = hi ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
+                    check(got == exp, "qwen35 " + tname + " expected " + ggml_type_name(exp) + ", got " + ggml_type_name(got));
+                    if (got == GGML_TYPE_Q6_K) { promoted_qkv.push_back(il); }
+                } else if (tname.find(".attn_gate.weight") != std::string::npos) {
                     check(got == GGML_TYPE_Q4_K, "qwen35 " + tname + " should be Q4_K");
                 } else if (match_blk_suffix(tname, "ffn_down.weight", il)) {
                     const bool hi = ft == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M && expected_use_more_bits(il, n_layer);
@@ -344,35 +348,24 @@ static void test_dense_qwen35_hybrid() {
                     const ggml_type exp = hi ? GGML_TYPE_Q6_K : GGML_TYPE_Q4_K;
                     check(got == exp, "qwen35 " + tname + " expected " + ggml_type_name(exp) + ", got " + ggml_type_name(got));
                     if (got == GGML_TYPE_Q6_K) { promoted_v.push_back(il); }
-                } else if (match_blk_suffix(tname, "attn_output.weight", il)) {
-                    const bool hi = ft == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M && expected_use_more_bits(il, n_layer);
-                    const ggml_type exp = hi ? GGML_TYPE_Q6_K : def;
-                    check(got == exp, "qwen35 " + tname + " expected " + ggml_type_name(exp) + ", got " + ggml_type_name(got));
-                    if (got == GGML_TYPE_Q6_K) { promoted_o.push_back(il); }
-                } else if (match_blk_suffix(tname, "ssm_out.weight", il)) {
-                    const bool hi = ft == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M && expected_use_more_bits(il, n_layer);
-                    const ggml_type exp = hi ? GGML_TYPE_Q6_K : def;
-                    check(got == exp, "qwen35 " + tname + " expected " + ggml_type_name(exp) + ", got " + ggml_type_name(got));
-                    if (got == GGML_TYPE_Q6_K) { promoted_ssm_out.push_back(il); }
                 } else {
-                    check(got == def, "qwen35 " + tname + " should keep default type");
+                    check(got == def, "qwen35 " + tname + " should keep default type, got " + ggml_type_name(got));
                 }
             }
 
             if (n_layer == 64 && ft == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M) {
                 check(promoted_down.size() == 32, "qwen35 64L ffn_down promoted count == 32");
                 check(promoted_v.size() == 8, "qwen35 64L attn_v promoted count == 8");
-                check(promoted_o.size() == 8, "qwen35 64L attn_output promoted count == 8");
-                check(promoted_ssm_out.size() == 24, "qwen35 64L ssm_out promoted count == 24");
+                check(promoted_qkv.size() == 24, "qwen35 64L attn_qkv promoted count == 24");
 
                 printf("qwen35 64L Dense CHIRAL_45_M promoted ffn_down (%zu/64):", promoted_down.size());
                 for (int l : promoted_down) { printf(" %d", l); }
                 printf("\n");
-                printf("qwen35 64L Dense CHIRAL_45_M promoted attn_v/attn_output (%zu/16):", promoted_v.size());
+                printf("qwen35 64L Dense CHIRAL_45_M promoted attn_v (%zu/16):", promoted_v.size());
                 for (int l : promoted_v) { printf(" %d", l); }
                 printf("\n");
-                printf("qwen35 64L Dense CHIRAL_45_M promoted ssm_out (%zu/48):", promoted_ssm_out.size());
-                for (int l : promoted_ssm_out) { printf(" %d", l); }
+                printf("qwen35 64L Dense CHIRAL_45_M promoted attn_qkv (%zu/48):", promoted_qkv.size());
+                for (int l : promoted_qkv) { printf(" %d", l); }
                 printf("\n");
             }
         }

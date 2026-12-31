@@ -397,8 +397,9 @@ int main() {
             t.per_expert = true;
             failed += !check(cpu.get(), gpu.get(), t, &hit_mmq);
         }
-        if (!hit_mmvq || !hit_mmq) {
-            printf("FAIL %s missing SwiGLU fusion (MMVQ=%d MMQ=%d)\n", ggml_op_name(op), hit_mmvq, hit_mmq);
+        const bool expect_mmq = op == GGML_OP_MUL_MAT_ID;
+        if (!hit_mmvq || hit_mmq != expect_mmq) {
+            printf("FAIL %s unexpected SwiGLU fusion (MMVQ=%d MMQ=%d expected_MMQ=%d)\n", ggml_op_name(op), hit_mmvq, hit_mmq, expect_mmq);
             ++failed;
         }
     }
