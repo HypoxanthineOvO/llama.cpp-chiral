@@ -328,6 +328,66 @@ template <int J, bool fallback, bool has_fusion> static __device__ __forceinline
     const int tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
     const int lane = tid % groups;
     const int kb = lane / 4;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    static_assert(sizeof(block_chiral_35) == 14, "expected 14-byte block_chiral_35");
+    static_assert(groups == 32, "full-warp shuffle assumes groups == 32");
+    if (remaining >= 8 &&
+        ((uintptr_t(x) & 3) == 0) &&
+        (!has_fusion || (uintptr_t(x_gate) & 3) == 0) &&
+        ((kbx0 & 1) == 0) &&
+        ((stride & 1) == 0)) {
+        constexpr int row_step = threads / groups;
+        static_assert(I % row_step == 0, "each lane must load the same number of rows");
+        constexpr int rows_per_lane = I / row_step;
+        constexpr int target_B = fallback ? 4 : 16;
+        constexpr int B = (target_B <= rows_per_lane && rows_per_lane % target_B == 0) ? target_B : 1;
+        const int row_base = tid / groups;
+
+#pragma unroll 1
+        for (int i0 = 0; i0 < I; i0 += B * row_step) {
+            uint32_t raw[B];
+#pragma unroll
+            for (int r = 0; r < B; ++r) {
+                const int i = i0 + r * row_step + row_base;
+                const int src = fallback ? min(i, i_max) : i;
+                const uint32_t * row32 = reinterpret_cast<const uint32_t *>(
+                    ggml_cuda_mmq_x_row<block_chiral_35, has_fusion>(x, x_gate, kbx0, src, stride));
+                raw[r] = lane < 28 ? row32[lane] : 0u;
+            }
+            const int g = lane % 4;
+            const int b0 = 14 * kb;
+            const int hw = b0 >> 2;
+            const int hs = (b0 & 2) << 3;
+            const int p0 = b0 + 2 + 3 * g;
+            const int pw = p0 >> 2;
+            const int pw_hi = min(pw + 1, 27);
+            const int ps = (p0 & 3) << 3;
+#pragma unroll
+            for (int r = 0; r < B; ++r) {
+                const int i = i0 + r * row_step + row_base;
+                const uint32_t hdr = (__shfl_sync(0xffffffffu, raw[r], hw, 32) >> hs) & 0xffffu;
+                const uint32_t lo_w = __shfl_sync(0xffffffffu, raw[r], pw, 32);
+                const uint32_t hi_w = __shfl_sync(0xffffffffu, raw[r], pw_hi, 32);
+                const uint32_t payload = __funnelshift_r(lo_w, hi_w, ps);
+                int scale;
+                const int2 q = chiral_35_decode(hdr, payload, g, scale);
+                int * row = tile + i * pitch;
+                if constexpr (pitch % 2 == 0) {
+                    ((int2 *) row)[lane] = q;
+                } else {
+                    row[2*lane + 0] = q.x;
+                    row[2*lane + 1] = q.y;
+                }
+                if (g == 0) {
+                    ((float *) (row + 2*MMQ_TILE_NE_K))[kb + (staggered ? (i/8)%4 : 0)] = chiral_35_scale(scale);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     // A lane has the same K block in all rows. Clear missing blocks once on the last tile.
     if (kb >= remaining) {
 #pragma unroll 1
@@ -381,6 +441,71 @@ template <int J, bool fallback, bool has_fusion> static __device__ __forceinline
     const int tid = threadIdx.y*ggml_cuda_get_physical_warp_size() + threadIdx.x;
     const int lane = tid % groups;
     const int kb = lane / 4;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && !defined(GGML_USE_HGGC)
+    static_assert(sizeof(block_chiral_45) == 18, "expected 18-byte block_chiral_45");
+    static_assert(groups == 32, "full-warp shuffle assumes groups == 32");
+    if (remaining >= 8 &&
+        ((uintptr_t(x) & 3) == 0) &&
+        (!has_fusion || (uintptr_t(x_gate) & 3) == 0) &&
+        ((kbx0 & 1) == 0) &&
+        ((stride & 1) == 0)) {
+        constexpr int row_step = threads / groups;
+        static_assert(I % row_step == 0, "each lane must load the same number of rows");
+        constexpr int rows_per_lane = I / row_step;
+        constexpr int target_B = fallback ? 4 : 16;
+        constexpr int B = (target_B <= rows_per_lane && rows_per_lane % target_B == 0) ? target_B : 1;
+        const int row_base = tid / groups;
+        const int g = lane % 4;
+
+#pragma unroll 1
+        for (int i0 = 0; i0 < I; i0 += B * row_step) {
+            uint32_t w0[B];
+            uint32_t tail[B];
+#pragma unroll
+            for (int r = 0; r < B; ++r) {
+                const int i = i0 + r * row_step + row_base;
+                const int src = fallback ? min(i, i_max) : i;
+                const uint32_t * row32 = reinterpret_cast<const uint32_t *>(
+                    ggml_cuda_mmq_x_row<block_chiral_45, has_fusion>(x, x_gate, kbx0, src, stride));
+                w0[r] = row32[lane];
+                tail[r] = kb == 7 ? row32[32 + g] : 0u;
+            }
+            const int b0 = 18 * kb;
+            const int hw = b0 >> 2;
+            const int hs = (b0 & 2) << 3;
+            const int p0 = b0 + 2 + 4 * g;
+            const int pw = p0 >> 2;
+            const int ps = (p0 & 3) << 3;
+#pragma unroll
+            for (int r = 0; r < B; ++r) {
+                const int i = i0 + r * row_step + row_base;
+                const uint32_t hdr = (__shfl_sync(0xffffffffu, w0[r], hw, 32) >> hs) & 0xffffu;
+                const uint32_t lo_w = __shfl_sync(0xffffffffu, w0[r], pw & 31, 32);
+                const uint32_t hi_w = __shfl_sync(0xffffffffu, w0[r], min(pw + 1, 31), 32);
+                const uint32_t pair32 = kb == 7 ? tail[r] : __funnelshift_r(lo_w, hi_w, ps);
+                const int scale = hdr & 255;
+                const int sel = hdr >> (8 + 2 * g);
+                const uint32_t mask = 0u - uint32_t(scale != 0 && scale < 248);
+                const int2 q = make_int2(
+                    chiral_45_decode(pair32, sel & 1) & mask,
+                    chiral_45_decode(pair32 >> 16, (sel >> 1) & 1) & mask);
+                int * row = tile + i * pitch;
+                if constexpr (pitch % 2 == 0) {
+                    ((int2 *) row)[lane] = q;
+                } else {
+                    row[2*lane + 0] = q.x;
+                    row[2*lane + 1] = q.y;
+                }
+                if (g == 0) {
+                    ((float *) (row + 2*MMQ_TILE_NE_K))[kb + (staggered ? (i/8)%4 : 0)] = chiral_45_scale(scale);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     // A lane has the same K block in all rows. Clear missing blocks once on the last tile.
     if (kb >= remaining) {
 #pragma unroll 1

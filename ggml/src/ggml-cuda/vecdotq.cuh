@@ -748,27 +748,37 @@ static __device__ __forceinline__ int2 chiral_35_unpack_pair(const block_chiral_
 #endif
 }
 
-#define VDR_CHIRAL_35_Q8_1_MMVQ 2
+#define VDR_CHIRAL_35_Q8_1_MMVQ 8
 
 static __device__ __forceinline__ float vec_dot_chiral_35_q8_1(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int & kbx, const int & iqs) {
+    GGML_UNUSED(iqs);
     const block_chiral_35 & b = ((const block_chiral_35 *) vbq)[kbx];
     int scale;
-    const int2 q = chiral_35_unpack_aligned(b, iqs / 2, scale);
-    int sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, iqs), 0);
-    sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, iqs + 1), sum);
+    int sum = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const int2 q = chiral_35_unpack_aligned(b, g, scale);
+        sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, 2*g + 0), sum);
+        sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, 2*g + 1), sum);
+    }
     return sum * (chiral_35_scale(scale) * __low2float(y->ds));
 }
 
-#define VDR_CHIRAL_45_Q8_1_MMVQ 2
+#define VDR_CHIRAL_45_Q8_1_MMVQ 8
 
 static __device__ __forceinline__ float vec_dot_chiral_45_q8_1(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ y, const int & kbx, const int & iqs) {
+    GGML_UNUSED(iqs);
     const block_chiral_45 & b = ((const block_chiral_45 *) vbq)[kbx];
     int scale;
-    const int2 q = chiral_45_unpack_aligned(b, iqs / 2, scale);
-    int sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, iqs), 0);
-    sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, iqs + 1), sum);
+    int sum = 0;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int2 q = chiral_45_unpack_aligned(b, r, scale);
+        sum = ggml_cuda_dp4a(q.x, get_int_b4(y->qs, 2*r + 0), sum);
+        sum = ggml_cuda_dp4a(q.y, get_int_b4(y->qs, 2*r + 1), sum);
+    }
     return sum * (chiral_45_scale(scale) * __low2float(y->ds));
 }
 
