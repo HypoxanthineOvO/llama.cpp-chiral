@@ -10,7 +10,8 @@ static __device__ __forceinline__ float chiral_35_scale(int code) {
 
 static __device__ __forceinline__ int chiral_35_lookup(uint32_t lo, uint32_t hi, uint32_t bits) {
     // Spread four 3-bit indices into the low bits of four PRMT selectors.
-    const uint32_t sel = (bits & 7) | ((bits << 1) & 0x70) | ((bits << 2) & 0x700) | ((bits << 3) & 0x7000);
+    const uint32_t t = (bits & 0x003fu) | ((bits & 0x0fc0u) << 2);
+    const uint32_t sel = (t & 0x0707u) | ((t & 0x3838u) << 1);
 #if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA) || defined(GGML_USE_HGGC)
     const uint64_t lut = lo | (uint64_t(hi) << 32);
     uint32_t result = 0;
