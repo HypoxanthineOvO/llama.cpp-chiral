@@ -323,6 +323,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_PTQ1_0  = 129, // except 1d tensors
         GGML_FTYPE_MOSTLY_CHIRAL_35 = 130, // except 1d tensors
         GGML_FTYPE_MOSTLY_CHIRAL_45 = 131, // except 1d tensors
+        GGML_FTYPE_MOSTLY_CHIRAL_45_M = 132, // except 1d tensors
     };
 
     // available tensor operations:

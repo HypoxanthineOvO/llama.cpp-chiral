@@ -28,7 +28,7 @@
 
 - **Single 24 GB GPU (RTX 4090 / 3090):** `Chiral-3.5` (`15.22 GiB`) + data-free `Chiral-KV-3.5` + CPU-mmap Engram + native MTP (`d=2`) runs **full 1M (`1,048,576`) context + MTP** in **`22.30 GiB`** net peak VRAM (`4/4` Needle hits, `0 OOM`, `0` graph reallocations) at **`192.6 tok/s`** (short-context coding), **`98.3 tok/s`** (512K), and **`58.9 tok/s`** (1M) — scoring **`342.5 / 800`** (Fair) / **`339.8 / 800`** (Release) on our internal 8-task coding & agent suite (`+37.6–40.3 pts` over apples-to-apples `IQ3_S Fair`, edging `Q4_K_M` `337.2` while saving `5.27 GiB`).
 - **Single 32 GB GPU (RTX 5090):** `Chiral-4.5 M` (`20.42 GiB`, matching `Q4_K_M`'s 21-layer `Q6_K` policy while `68 MiB` smaller) scores **`354.7 / 800`** (**`+17.5 pts`** over `Q4_K_M`, `195.7 / 400` across 4 code reviews) and beats same-imatrix `Q4_K_M` on WT2 PPL (`6.6718` vs `6.6738`) at **`202.6 tok/s`** server decode; compact pure-expert `Chiral-4.5` (`19.07 GiB`, `6.6723`) saves `1.42 GiB` at **`211.3 tok/s`**.
-- **Strict Fair vs. Release Separation:** Default `llama-quantize ... CHIRAL_35 / CHIRAL_45` stays a clean standard-imatrix baseline. Opt-in zero-inference-overhead offline refinement (`--chiral-gram-only` + `--chiral-refine`) lives behind `-DLLAMA_CHIRAL_OFFLINE=ON` and keeps exact file size, VRAM, and inference speed unchanged.
+- **Strict Fair vs. Release Separation:** Default `llama-quantize ... CHIRAL_35 / CHIRAL_45 / CHIRAL_45_M` stays a clean standard-imatrix baseline. Opt-in zero-inference-overhead offline refinement (`--chiral-gram-only` + `--chiral-refine`) lives behind `-DLLAMA_CHIRAL_OFFLINE=ON` and keeps exact file size, VRAM, and inference speed unchanged.
 
 ---
 
@@ -46,9 +46,17 @@ For `Qwen4-35B-A3B` with CPU-mmap lazy `engram-Q8_0.gguf`:
 
 ## Quick Start
 
-### 1. Build from Source (CUDA)
+### 1. Prebuilt Releases or Build from Source (CUDA)
 
-> **Important:** `chiral_35-chiral_35` is **not** in the default `GGML_CUDA_FA_QUANTS` list. Pass it explicitly to enable the native zero-F16-scratch quantized FlashAttention kernels.
+Prebuilt Linux `x86_64` CUDA and CPU release tarballs (with `SHA256SUMS.txt`) are published on [GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases). They bundle the required `libggml*.so*` and `libllama*.so*` libraries with `$ORIGIN` RPATH, so extracted binaries run directly without setting `LD_LIBRARY_PATH`. To build the same release tarball locally, run:
+
+```bash
+bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120"
+# or CPU-only:
+bash tools/chiral/package-release.sh --mode cpu
+```
+
+> **Important:** When building manually with CMake, `chiral_35-chiral_35` is **not** in the default `GGML_CUDA_FA_QUANTS` list. Pass it explicitly to enable the native zero-F16-scratch quantized FlashAttention kernels.
 
 ```bash
 git clone https://github.com/HypoxanthineOvO/llama.cpp-chiral.git
@@ -89,13 +97,12 @@ cmake --build build-offline --target llama-quantize llama-imatrix test-chiral-of
   -f calib_multidomain.txt -c 2048 --chunks 100 -ngl 99 \
   -o Qwen4-35B-A3B-multidomain.imatrix
 
-# 2) Quantize to Chiral-3.5 (15.22 GiB, 24 GB tier), Chiral-4.5 M (20.42 GiB, 32 GB tier, matches Q4_K_M Q6_K layers), or compact Chiral-4.5 (19.07 GiB)
+# 2) Quantize to Chiral-3.5 (15.22 GiB, 24 GB tier), Chiral-4.5 M (20.42 GiB, 32 GB tier, automatic proportional Q6_K promotion), or compact Chiral-4.5 (19.07 GiB)
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
   Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_35-fair.gguf CHIRAL_35
 
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
-  --tensor-type '^blk\.(0|1|2|3|4|7|10|13|16|19|22|25|28|31|34|35|36|37|38|39|40)\.ffn_down_exps\.weight$=q6_k' \
-  Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45_M.gguf CHIRAL_45
+  Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45_M.gguf CHIRAL_45_M
 
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
   Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45-fair.gguf CHIRAL_45
@@ -228,9 +235,10 @@ Tasks **A–D**: 4 repository & engineering code reviews, **E**: Python codebase
 ## Testing & Verification
 
 ```bash
-cmake --build build --target test-quantize-fns test-chiral-cuda test-chiral-45-cuda test-chiral-kv test-chiral-qsa -j
+cmake --build build --target test-quantize-fns test-chiral-45-m test-chiral-cuda test-chiral-45-cuda test-chiral-kv test-chiral-qsa -j
 
 ./build/bin/test-quantize-fns -v
+./build/bin/test-chiral-45-m
 GGML_CUDA_CHIRAL_REQUIRE_FUSION=1 ./build/bin/test-chiral-cuda
 ./build/bin/test-chiral-45-cuda
 ./build/bin/test-chiral-kv

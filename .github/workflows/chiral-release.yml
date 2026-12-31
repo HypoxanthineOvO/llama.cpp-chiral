@@ -1,0 +1,117 @@
+name: Chiral Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (defaults to git describe)"
+        required: false
+        type: string
+      cuda_architectures:
+        description: "Semicolon-separated CUDA architectures"
+        required: false
+        default: "80;86;89;90;120"
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-cuda:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libssl-dev ccache
+
+      - name: Install CUDA Toolkit 12.8
+        uses: Jimver/cuda-toolkit@v0.2.26
+        with:
+          cuda: "12.8.0"
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "cudart_dev", "cccl"]'
+
+      - name: Build and package CUDA release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CUDA_ARCH: ${{ inputs.cuda_architectures }}
+        run: |
+          VERSION="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
+          CUDA_ARCH="${INPUT_CUDA_ARCH:-80;86;89;90;120}"
+          bash tools/chiral/package-release.sh \
+            --mode cuda \
+            --cuda-arch "${CUDA_ARCH}" \
+            --version "${VERSION}" \
+            --build-dir build-cuda \
+            --out-dir dist-cuda
+
+      - name: Upload CUDA tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: chiral-linux-x86_64-cuda
+          path: dist-cuda/*.tar.gz
+          if-no-files-found: error
+
+  build-linux-cpu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config libssl-dev ccache
+
+      - name: Build and package CPU release
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION="${INPUT_VERSION:-${GITHUB_REF_NAME}}"
+          bash tools/chiral/package-release.sh \
+            --mode cpu \
+            --version "${VERSION}" \
+            --build-dir build-cpu \
+            --out-dir dist-cpu
+
+      - name: Upload CPU tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: chiral-linux-x86_64-cpu
+          path: dist-cpu/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-cuda, build-linux-cpu]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach assets to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt

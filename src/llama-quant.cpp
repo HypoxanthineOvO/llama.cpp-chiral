@@ -304,13 +304,17 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     // do not quantize expert gating tensors
     quantize &= name.find("ffn_gate_inp.weight") == std::string::npos;
 
-    if (params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 || params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+    if (params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 ||
+        params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45 ||
+        params->ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M) {
         quantize &= name.find("hc_attn_mix.weight")         == std::string::npos;
         quantize &= name.find("hc_ffn_mix.weight")          == std::string::npos;
         quantize &= name.find("ffn_gate_inp_shexp.weight") == std::string::npos;
         quantize &= name.find("_norm")                    == std::string::npos;
         quantize &= name.find(".indexer.")                == std::string::npos;
         quantize &= name.find("conv1d")                   == std::string::npos;
+        quantize &= name.find(".ssm_a.weight")            == std::string::npos;
+        quantize &= name.find(".ssm_dt.weight")           == std::string::npos;
     }
 
     // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
@@ -549,17 +553,40 @@ static double bits_per_weight(ggml_type t) {
 static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
     const std::string name = ggml_get_name(tensor);
 
-    if (ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 || ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+    auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
+        return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
+    };
+
+    if (ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_35 ||
+        ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45 ||
+        ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M) {
+        const bool is_chiral_45_m = ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45_M;
+        auto try_parse_chiral_layer = [&qs](const std::string & tname, int & i_layer, int & n_layer) -> bool {
+            n_layer = (int) qs.model.hparams.n_layer_all;
+            if (n_layer <= 0) {
+                return false;
+            }
+            if (sscanf(tname.c_str(), "blk.%d.", &i_layer) != 1 &&
+                sscanf(tname.c_str(), "dec.blk.%d.", &i_layer) != 1) {
+                return false;
+            }
+            return i_layer >= 0 && i_layer < n_layer;
+        };
+
         if (category == TENSOR_CATEGORY_OUTPUT) {
             return GGML_TYPE_Q6_K;
         }
         if (category == TENSOR_CATEGORY_ATTENTION_QKV) {
             return GGML_TYPE_Q4_K;
         }
+        if (category == TENSOR_CATEGORY_ATTENTION_GATE) {
+            return GGML_TYPE_Q4_K;
+        }
         if (name == "per_layer_token_embd.weight" ||
             name.find(".ssm_beta.weight")       != std::string::npos ||
             name.find(".ssm_alpha.weight")      != std::string::npos ||
-            name.find(".ssm_beta_alpha.weight") != std::string::npos) {
+            name.find(".ssm_beta_alpha.weight") != std::string::npos ||
+            name.find(".ssm_ba.weight")         != std::string::npos) {
             return GGML_TYPE_Q8_0;
         }
         if (qs.model.hparams.n_expert > 1) {
@@ -597,16 +624,32 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
                 name.find(".nextn.eh_proj.weight")       != std::string::npos) {
                 return GGML_TYPE_Q4_K;
             }
-        } else if (category == TENSOR_CATEGORY_ATTENTION_V) {
-            const auto & hp = qs.model.hparams;
-            unsigned il = 0;
-            const bool layer = sscanf(name.c_str(), "blk.%u.", &il) == 1 && il < hp.n_layer_all;
-            const bool qsa = layer && qs.model.arch == LLM_ARCH_QWEN4EXP && hp.dsv4_compress_ratios[il] > 0;
-            if (qsa || hp.n_gqa(layer ? il : 0) >= 4) {
-                return GGML_TYPE_Q4_K;
+            if (is_chiral_45_m && category == TENSOR_CATEGORY_FFN_DOWN) {
+                int i_layer = 0, n_layer = 0;
+                if (try_parse_chiral_layer(name, i_layer, n_layer) && use_more_bits(i_layer, n_layer)) {
+                    return GGML_TYPE_Q6_K;
+                }
+            }
+        } else {
+            int i_layer = 0, n_layer = 0;
+            const bool has_layer = try_parse_chiral_layer(name, i_layer, n_layer);
+            if (is_chiral_45_m && has_layer && use_more_bits(i_layer, n_layer) && (
+                category == TENSOR_CATEGORY_FFN_DOWN ||
+                category == TENSOR_CATEGORY_ATTENTION_V ||
+                category == TENSOR_CATEGORY_ATTENTION_OUTPUT ||
+                name.find(".ssm_out.weight") != std::string::npos)) {
+                return GGML_TYPE_Q6_K;
+            }
+            if (category == TENSOR_CATEGORY_ATTENTION_V) {
+                const auto & hp = qs.model.hparams;
+                const bool qsa = has_layer && qs.model.arch == LLM_ARCH_QWEN4EXP && hp.dsv4_compress_ratios[i_layer] > 0;
+                if (qsa || hp.n_gqa(has_layer ? (unsigned) i_layer : 0) >= 4) {
+                    return GGML_TYPE_Q4_K;
+                }
             }
         }
-        if (ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45 && qs.model.arch == LLM_ARCH_QWEN4EXP && qs.model.hparams.n_expert > 1) {
+        if ((ftype == LLAMA_FTYPE_MOSTLY_CHIRAL_45 || is_chiral_45_m) &&
+            qs.model.arch == LLM_ARCH_QWEN4EXP && qs.model.hparams.n_expert > 1) {
             static const std::regex routed(R"(blk\.[0-9]+\.ffn_(down|up|gate|gate_up)_exps\.weight)");
             if (!std::regex_match(name, routed)) {
                 return GGML_TYPE_CHIRAL_35;
@@ -617,9 +660,6 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
     // TODO: avoid hardcoded tensor names - use the TN_* constants
     const llm_arch arch = qs.model.arch;
-    auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
-        return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
-    };
 
     const int n_expert = std::max(1, (int)qs.model.hparams.n_expert);
     auto layer_info = [n_expert] (int i_layer, int n_layer, const char * tname) {
@@ -3445,8 +3485,9 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
         case LLAMA_FTYPE_MOSTLY_PTQ1_0:  return GGML_TYPE_PTQ1_0;
-        case LLAMA_FTYPE_MOSTLY_CHIRAL_35: return GGML_TYPE_CHIRAL_35;
-        case LLAMA_FTYPE_MOSTLY_CHIRAL_45: return GGML_TYPE_CHIRAL_45;
+        case LLAMA_FTYPE_MOSTLY_CHIRAL_35:   return GGML_TYPE_CHIRAL_35;
+        case LLAMA_FTYPE_MOSTLY_CHIRAL_45:   return GGML_TYPE_CHIRAL_45;
+        case LLAMA_FTYPE_MOSTLY_CHIRAL_45_M: return GGML_TYPE_CHIRAL_45;
         // Lattice and Non-linear quants
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;
@@ -3532,7 +3573,9 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                 auto & weights = kv.second;
                 for (size_t j = 0; j < weights.size(); ++j) {
                     if (std::isfinite(weights[j])) { continue; }
-                    if (ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_35 && ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_45) {
+                    if (ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_35 &&
+                        ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_45 &&
+                        ftype != LLAMA_FTYPE_MOSTLY_CHIRAL_45_M) {
                         throw std::runtime_error(format("imatrix contains non-finite value %f\n", weights[j]));
                     }
                     const size_t block = ggml_blck_size(llama_ftype_get_default_type(ftype));

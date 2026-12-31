@@ -7936,6 +7936,7 @@ class LlamaFileType(IntEnum):
     MOSTLY_PTQ1_0        = 143  # except 1d tensors
     MOSTLY_CHIRAL_35     = 144  # except 1d tensors
     MOSTLY_CHIRAL_45     = 145  # except 1d tensors
+    MOSTLY_CHIRAL_45_M   = 146  # except 1d tensors
 
     GUESSED              = 1024  # not specified in the model file
 

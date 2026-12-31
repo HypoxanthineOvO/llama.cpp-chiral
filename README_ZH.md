@@ -28,7 +28,7 @@
 
 - **24 GB 单卡（RTX 4090 / 3090）：** `Chiral-3.5`（`15.22 GiB`）+ 无数据拟合 `Chiral-KV-3.5` + CPU mmap Engram + 原生 MTP（`d=2`），在 **`22.30 GiB`** 净峰值显存内跑通 **完整 1M（`1,048,576`）上下文 + MTP**（4 档大海捞针全命中、`0 OOM`、`0` 图重分配），短上下文代码生成 **`192.6 tok/s`**、512K **`98.3 tok/s`**、1M **`58.9 tok/s`**；内部 8 项代码与 Agent 评测总分 **`342.5 / 800`**（公平版）/ **`339.8 / 800`**（精炼版），领先同配方 `IQ3_S 公平版`（`302.2`）**+37.6 至 +40.3 分**，且略高于 `Q4_K_M`（`337.2`）并省下 **`5.27 GiB`**。
 - **32 GB 单卡（RTX 5090）：** `Chiral-4.5 M`（`20.42 GiB`，对齐 `Q4_K_M` 21 层 `Q6_K` 且小 `68 MiB`）拿到 **`354.7 / 800`**（领先 `Q4_K_M` **+17.5 分**，4 项代码审查 `195.7 / 400`），同 imatrix 下 WT2 PPL 优于 `Q4_K_M`（`6.6718` vs `6.6738`），256K 服务端均速 **`202.6 tok/s`**；轻装版 `Chiral-4.5`（`19.07 GiB`，`6.6723`）再省 `1.42 GiB`、4K 生成 **`211.3 tok/s`**。
-- **公平版与精炼版解耦：** 默认 `llama-quantize ... CHIRAL_35 / CHIRAL_45` 保持标准 imatrix 公平基线；可选的零推理开销离线精炼管线（`--chiral-gram-only` + `--chiral-refine`）隔离在 `-DLLAMA_CHIRAL_OFFLINE=ON` 后，成品字节数、显存与推理速度完全不变。
+- **公平版与精炼版解耦：** 默认 `llama-quantize ... CHIRAL_35 / CHIRAL_45 / CHIRAL_45_M` 保持标准 imatrix 公平基线；可选的零推理开销离线精炼管线（`--chiral-gram-only` + `--chiral-refine`）隔离在 `-DLLAMA_CHIRAL_OFFLINE=ON` 后，成品字节数、显存与推理速度完全不变。
 
 ---
 
@@ -46,9 +46,17 @@
 
 ## 快速上手
 
-### 1. 从源码编译（CUDA）
+### 1. 预编译发布包或从源码编译（CUDA）
 
-> **注意：** `chiral_35-chiral_35` 不在默认的 `GGML_CUDA_FA_QUANTS` 列表里，编译时务必显式传入以启用零整层 F16 副本的原生量化 FlashAttention 内核。
+[GitHub Releases](https://github.com/HypoxanthineOvO/llama.cpp-chiral/releases) 提供 Linux `x86_64` CUDA 与 CPU 预编译压缩包（附 `SHA256SUMS.txt`），内置所需 `libggml*.so*` 与 `libllama*.so*` 并写入 `$ORIGIN` RPATH，解压到任意目录后无需设置 `LD_LIBRARY_PATH` 即可直接运行。如需本地打包同款发布包：
+
+```bash
+bash tools/chiral/package-release.sh --mode cuda --cuda-arch "80;86;89;90;120"
+# 或纯 CPU：
+bash tools/chiral/package-release.sh --mode cpu
+```
+
+> **注意：** 手动用 CMake 编译时，`chiral_35-chiral_35` 不在默认的 `GGML_CUDA_FA_QUANTS` 列表里，务必显式传入以启用零整层 F16 副本的原生量化 FlashAttention 内核。
 
 ```bash
 git clone https://github.com/HypoxanthineOvO/llama.cpp-chiral.git
@@ -89,13 +97,12 @@ cmake --build build-offline --target llama-quantize llama-imatrix test-chiral-of
   -f calib_multidomain.txt -c 2048 --chunks 100 -ngl 99 \
   -o Qwen4-35B-A3B-multidomain.imatrix
 
-# 2) 量化为 Chiral-3.5（15.22 GiB，24 GB 档）、Chiral-4.5 M（20.42 GiB，32 GB 档，对齐 Q4_K_M 的 21 层 Q6_K）或轻装 Chiral-4.5（19.07 GiB）
+# 2) 量化为 Chiral-3.5（15.22 GiB，24 GB 档）、Chiral-4.5 M（20.42 GiB，32 GB 档，按层数比例自动将关键层提升至 Q6_K）或轻装 Chiral-4.5（19.07 GiB）
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
   Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_35-fair.gguf CHIRAL_35
 
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
-  --tensor-type '^blk\.(0|1|2|3|4|7|10|13|16|19|22|25|28|31|34|35|36|37|38|39|40)\.ffn_down_exps\.weight$=q6_k' \
-  Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45_M.gguf CHIRAL_45
+  Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45_M.gguf CHIRAL_45_M
 
 ./build/bin/llama-quantize --imatrix Qwen4-35B-A3B-multidomain.imatrix \
   Qwen4-35B-A3B-no-ple-bf16.gguf Qwen4-35B-A3B-CHIRAL_45-fair.gguf CHIRAL_45
@@ -228,9 +235,10 @@ cmake --build build-offline --target llama-quantize llama-imatrix test-chiral-of
 ## 测试与验证
 
 ```bash
-cmake --build build --target test-quantize-fns test-chiral-cuda test-chiral-45-cuda test-chiral-kv test-chiral-qsa -j
+cmake --build build --target test-quantize-fns test-chiral-45-m test-chiral-cuda test-chiral-45-cuda test-chiral-kv test-chiral-qsa -j
 
 ./build/bin/test-quantize-fns -v
+./build/bin/test-chiral-45-m
 GGML_CUDA_CHIRAL_REQUIRE_FUSION=1 ./build/bin/test-chiral-cuda
 ./build/bin/test-chiral-45-cuda
 ./build/bin/test-chiral-kv
