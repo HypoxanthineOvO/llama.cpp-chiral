@@ -9,6 +9,7 @@
 [![Formats](https://img.shields.io/badge/Formats-Chiral--3.5%20%7C%20Chiral--4.5%20%7C%20Chiral--KV--3.5-E11D48.svg)](#格式与系统优化)
 [![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Ada%20%7C%20Blackwell-475569.svg)](#快速上手)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.42837-B31B1B.svg)](https://arxiv.org/abs/2612.42837)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-预量化权重-F59E0B.svg)](https://huggingface.co/Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF)
 
 [English](README.md) · **简体中文** · [快速上手](#快速上手) · [单卡推荐配置](#单卡推荐配置) · [系统优化](#格式与系统优化) · [实测基准](#实测基准) · [引用](#引用)
 
@@ -29,6 +30,10 @@
 - **24 GB 单卡（RTX 4090 / 3090）：** `Chiral-3.5`（`15.22 GiB`）+ 无数据拟合 `Chiral-KV-3.5` + CPU mmap Engram + 原生 MTP（`d=2`），在 **`22.30 GiB`** 净峰值显存内跑通 **完整 1M（`1,048,576`）上下文 + MTP**（4 档大海捞针全命中、`0 OOM`、`0` 图重分配），短上下文代码生成 **`192.6 tok/s`**、512K **`98.3 tok/s`**、1M **`58.9 tok/s`**；内部 8 项代码与 Agent 评测总分 **`342.5 / 800`**（公平版）/ **`339.8 / 800`**（精炼版），领先同配方 `IQ3_S 公平版`（`302.2`）**+37.6 至 +40.3 分**，且略高于 `Q4_K_M`（`337.2`）并省下 **`5.27 GiB`**。
 - **32 GB 单卡（RTX 5090）：** `Chiral-4.5 M`（`20.42 GiB`，对齐 `Q4_K_M` 21 层 `Q6_K` 且小 `68 MiB`）拿到 **`354.7 / 800`**（领先 `Q4_K_M` **+17.5 分**，4 项代码审查 `195.7 / 400`），同 imatrix 下 WT2 PPL 优于 `Q4_K_M`（`6.6718` vs `6.6738`），256K 服务端均速 **`202.6 tok/s`**；轻装版 `Chiral-4.5`（`19.07 GiB`，`6.6723`）再省 `1.42 GiB`、4K 生成 **`211.3 tok/s`**。
 - **公平版与精炼版解耦：** 默认 `llama-quantize ... CHIRAL_35 / CHIRAL_45 / CHIRAL_45_M` 保持标准 imatrix 公平基线；可选的零推理开销离线精炼管线（`--chiral-gram-only` + `--chiral-refine`）隔离在 `-DLLAMA_CHIRAL_OFFLINE=ON` 后，成品字节数、显存与推理速度完全不变。
+
+**现成预量化 GGUF 权重（Hugging Face）：**
+- **MoE（24 GB / 32 GB 单卡）：** [`Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF`](https://huggingface.co/Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF)（`Chiral-3.5` 公平版/精炼版 `15.22 GiB`、`Chiral-4.5 M` `20.42 GiB` 与多域 imatrix）
+- **Dense（16 GB / 24 GB 单卡）：** [`Hypoxanthine/Qwen3.8-27B-Chiral-GGUF`](https://huggingface.co/Hypoxanthine/Qwen3.8-27B-Chiral-GGUF)（`Chiral-3.5` `12.10 GiB`、`Chiral-4.5` `14.65 GiB`、`Chiral-4.5 M` `15.67 GiB` 与多域 imatrix）
 
 ---
 
@@ -231,6 +236,21 @@ cmake --build build-offline --target llama-quantize llama-imatrix test-chiral-of
 | `IQ3_S`（公平版） | 14.98 | 34.3 | 29.0 | 41.7 | 56.3 | 55.0 | 0.0 | 2.5 | 83.3 | 302.2 | ✓ |
 
 <sub>`✓` 可流畅运行（`Chiral-3.5` 已实测满血 `1M+MTP`），`△` 仅适合短/中上下文，`✗` 超出 24 GB 显存。`Chiral-3.5`、`Chiral-4.5 M` 与 `IQ3_S（公平版）` 使用完全相同的 100 块多域 imatrix 与完全一致的非专家层保护（未保护的默认 `IQ3_S` 8 题总分为 `268.2 / 800`）。</sub>
+
+### 4. 单卡 RTX 5090（32 GB，`sm_120`）Dense 混合架构实测（`Qwen3.8-27B`，`v1.2.0` 内核）
+
+全档位使用同一份 100 块多域 imatrix（`llama-perplexity -c 2048 -b 512 -ub 512 -fa on`，`llama-bench -p 512,2048 -n 128 -fa 1 -ngl 99 -r 3`），搭载 `v1.2.0` 全 warp 32-bit 协同加载 MMQ 与 `VDR=8` MMVQ 内核：
+
+| 模型 | 体积 (GiB) | WT2 全量 (145c) PPL | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | 显存档位（配 `Chiral-KV-3.5`） |
+|---|---:|---:|---:|---:|---:|---|
+| `Q8_0`（单卡参考） | 27.05 | `6.3541 ± 0.0406` | 4,777.7 | — | 56.16 | 32 GB |
+| **`Chiral-4.5 M`**（内建档位） | **15.67** | **`6.3149 ± 0.0400`** | **4,277.0** | 4,083.3 | **87.93** | **24 GB**（32K `15.46 GiB`） |
+| **`Chiral-4.5`**（轻装版） | **14.65** | `6.3422 ± 0.0403` | **4,318.3** | **4,479.9** | **93.89** | **24 GB** |
+| `Q4_K_M`（同 imatrix） | 15.66 | `6.2980 ± 0.0399` | 4,378.2 | — | 88.64 | 24 GB |
+| **`Chiral-3.5`**（公平版） | **12.10** | `6.5593 ± 0.0425` | **4,568.0** | **4,569.1** | **107.32** | **16 GB**（128K `13.52 GiB`） |
+| `IQ3_S`（同 imatrix） | 11.74 | `6.5500 ± 0.0410` | 4,458.8 | — | 101.57 | 16 GB |
+
+- **Dense 与 MoE 双收益（`v1.2.0`）：** 相比 `v1.1.0`，`Chiral-3.5` 的 Dense prefill 提速 **`+60.5%`**（`2,847 → 4,569 tok/s`）、decode 提速 **`+10.9%`**（`96.8 → 107.3 tok/s`），双项反超 `IQ3_S`；`Chiral-4.5` 的 Dense prefill 提速 **`+56.2%`**（`2,868 → 4,480 tok/s`）、decode 提速 **`+7.1%`**（`87.6 → 93.9 tok/s`），双项反超 `Q4_K_M`。在 MoE `Qwen4-35B-A3B` 上，`Chiral-3.5` prompt 速度同步提升 **`+17%–23%`**（`2,624 → 3,076–3,231 tok/s`），decode 再涨 `+1%–2%`。
 
 ---
 

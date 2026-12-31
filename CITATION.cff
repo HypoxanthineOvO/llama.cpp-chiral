@@ -15,7 +15,7 @@ authors:
 repository-code: "https://github.com/HypoxanthineOvO/llama.cpp-chiral"
 url: "https://arxiv.org/abs/2612.42837"
 license: MIT
-version: "1.1.0"
+version: "1.2.0"
 date-released: 2026-12-31
 keywords:
   - llm-quantization

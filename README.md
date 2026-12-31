@@ -9,6 +9,7 @@
 [![Formats](https://img.shields.io/badge/Formats-Chiral--3.5%20%7C%20Chiral--4.5%20%7C%20Chiral--KV--3.5-E11D48.svg)](#formats--system-optimizations)
 [![CUDA](https://img.shields.io/badge/CUDA-Ampere%20%7C%20Ada%20%7C%20Blackwell-475569.svg)](#quick-start)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.42837-B31B1B.svg)](https://arxiv.org/abs/2612.42837)
+[![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Pre--Quantized%20GGUFs-F59E0B.svg)](https://huggingface.co/Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF)
 
 **English** · [简体中文](README_ZH.md) · [Quick Start](#quick-start) · [Single-GPU Presets](#recommended-single-gpu-presets) · [System Design](#formats--system-optimizations) · [Benchmarks](#benchmarks) · [Citation](#citation)
 
@@ -29,6 +30,10 @@
 - **Single 24 GB GPU (RTX 4090 / 3090):** `Chiral-3.5` (`15.22 GiB`) + data-free `Chiral-KV-3.5` + CPU-mmap Engram + native MTP (`d=2`) runs **full 1M (`1,048,576`) context + MTP** in **`22.30 GiB`** net peak VRAM (`4/4` Needle hits, `0 OOM`, `0` graph reallocations) at **`192.6 tok/s`** (short-context coding), **`98.3 tok/s`** (512K), and **`58.9 tok/s`** (1M) — scoring **`342.5 / 800`** (Fair) / **`339.8 / 800`** (Release) on our internal 8-task coding & agent suite (`+37.6–40.3 pts` over apples-to-apples `IQ3_S Fair`, edging `Q4_K_M` `337.2` while saving `5.27 GiB`).
 - **Single 32 GB GPU (RTX 5090):** `Chiral-4.5 M` (`20.42 GiB`, matching `Q4_K_M`'s 21-layer `Q6_K` policy while `68 MiB` smaller) scores **`354.7 / 800`** (**`+17.5 pts`** over `Q4_K_M`, `195.7 / 400` across 4 code reviews) and beats same-imatrix `Q4_K_M` on WT2 PPL (`6.6718` vs `6.6738`) at **`202.6 tok/s`** server decode; compact pure-expert `Chiral-4.5` (`19.07 GiB`, `6.6723`) saves `1.42 GiB` at **`211.3 tok/s`**.
 - **Strict Fair vs. Release Separation:** Default `llama-quantize ... CHIRAL_35 / CHIRAL_45 / CHIRAL_45_M` stays a clean standard-imatrix baseline. Opt-in zero-inference-overhead offline refinement (`--chiral-gram-only` + `--chiral-refine`) lives behind `-DLLAMA_CHIRAL_OFFLINE=ON` and keeps exact file size, VRAM, and inference speed unchanged.
+
+**Pre-Quantized GGUF Weights (Hugging Face):**
+- **MoE (`24 GB` / `32 GB`):** [`Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF`](https://huggingface.co/Hypoxanthine/Qwen4-35B-A3B-Chiral-GGUF) (`Chiral-3.5` Fair/Release `15.22 GiB`, `Chiral-4.5 M` `20.42 GiB`, multi-domain imatrix)
+- **Dense (`16 GB` / `24 GB`):** [`Hypoxanthine/Qwen3.8-27B-Chiral-GGUF`](https://huggingface.co/Hypoxanthine/Qwen3.8-27B-Chiral-GGUF) (`Chiral-3.5` `12.10 GiB`, `Chiral-4.5` `14.65 GiB`, `Chiral-4.5 M` `15.67 GiB`, multi-domain imatrix)
 
 ---
 
@@ -231,6 +236,21 @@ Tasks **A–D**: 4 repository & engineering code reviews, **E**: Python codebase
 | `IQ3_S` (Fair) | 14.98 | 34.3 | 29.0 | 41.7 | 56.3 | 55.0 | 0.0 | 2.5 | 83.3 | 302.2 | ✓ |
 
 <sub>`✓` fits comfortably (`1M+MTP` verified for `Chiral-3.5`), `△` short/mid context only, `✗` exceeds 24 GB VRAM. `Chiral-3.5`, `Chiral-4.5 M`, and `IQ3_S (Fair)` use the identical 100-chunk multi-domain imatrix and identical protected non-expert tensors (default unprotected `IQ3_S` at `14.75 GiB` scored `268.2 / 800`).</sub>
+
+### 4. Single RTX 5090 (32 GB, `sm_120`) — Dense Hybrid Model (`Qwen3.8-27B`, `v1.2.0` Kernels)
+
+Apples-to-apples 100-chunk multi-domain imatrix across all quantized formats (`llama-perplexity -c 2048 -b 512 -ub 512 -fa on`, `llama-bench -p 512,2048 -n 128 -fa 1 -ngl 99 -r 3`), with `v1.2.0` 32-bit warp-coalesced MMQ tile loaders and `VDR=8` MMVQ decode:
+
+| Model | File Size (GiB) | WT2 Full (145c) PPL | `pp512` (tok/s) | `pp2048` (tok/s) | `tg128` (tok/s) | Consumer GPU Fit (`Chiral-KV-3.5`) |
+|---|---:|---:|---:|---:|---:|---|
+| `Q8_0` *(single-5090 anchor)* | 27.05 | `6.3541 ± 0.0406` | 4,777.7 | — | 56.16 | 32 GB |
+| **`Chiral-4.5 M`** *(builtin)* | **15.67** | **`6.3149 ± 0.0400`** | **4,277.0** | 4,083.3 | **87.93** | **24 GB** (`15.46 GiB` @ 32K) |
+| **`Chiral-4.5`** *(compact)* | **14.65** | `6.3422 ± 0.0403` | **4,318.3** | **4,479.9** | **93.89** | **24 GB** |
+| `Q4_K_M` *(same imatrix)* | 15.66 | `6.2980 ± 0.0399` | 4,378.2 | — | 88.64 | 24 GB |
+| **`Chiral-3.5`** *(Fair)* | **12.10** | `6.5593 ± 0.0425` | **4,568.0** | **4,569.1** | **107.32** | **16 GB** (`13.52 GiB` @ 128K) |
+| `IQ3_S` *(same imatrix)* | 11.74 | `6.5500 ± 0.0410` | 4,458.8 | — | 101.57 | 16 GB |
+
+- **Dense & MoE Speedup (`v1.2.0`):** Compared to `v1.1.0`, `Chiral-3.5` dense prefill jumps **`+60.5%`** (`2,847 → 4,569 tok/s`) and decode **`+10.9%`** (`96.8 → 107.3 tok/s`, beating `IQ3_S` on both prefill and decode); `Chiral-4.5` dense prefill jumps **`+56.2%`** (`2,868 → 4,480 tok/s`) and decode **`+7.1%`** (`87.6 → 93.9 tok/s`, beating `Q4_K_M` on both). On MoE `Qwen4-35B-A3B`, `Chiral-3.5` prompt speed also improves **`+17%–23%`** (`2,624 → 3,076–3,231 tok/s`) with `+1%–2%` decode gain.
 
 ---
 
